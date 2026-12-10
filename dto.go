@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/mozziexwz/gameboost/internal/app"
 	"github.com/mozziexwz/gameboost/internal/logx"
@@ -29,9 +30,15 @@ type ConfigDTO struct {
 	Name     string `json:"name"`
 	Profile  string `json:"profile"`
 	Entrance string `json:"entrance"`
-	UDP      bool   `json:"udp"` // the node also serves UDP
+	TCP      bool   `json:"tcp"`
+	UDP      bool   `json:"udp"`
 	Error    string `json:"error"`
 	Current  bool   `json:"current"`
+}
+
+type ProcessRulesDTO struct {
+	Processes      []string `json:"processes"`
+	ProcessFolders []string `json:"processFolders"`
 }
 
 type ConflictDTO struct {
@@ -124,7 +131,7 @@ func toStatusDTO(st app.Status) StatusDTO {
 func toConfigDTOs(list []store.ConfigEntry, current string) []ConfigDTO {
 	out := make([]ConfigDTO, 0, len(list))
 	for _, c := range list {
-		dto := ConfigDTO{Name: c.Name, Profile: c.Profile, Entrance: c.Entrance, UDP: c.UDP, Current: strings.EqualFold(c.Name, current)}
+		dto := ConfigDTO{Name: c.Name, Profile: c.Profile, Entrance: c.Entrance, TCP: c.TCP, UDP: c.UDP, Current: strings.EqualFold(c.Name, current)}
 		if c.Err != nil {
 			dto.Error = c.Err.Error()
 		}
@@ -150,7 +157,7 @@ func toResultDTO(r probe.Result) ResultDTO {
 	}
 	return ResultDTO{
 		Text: r.Compact(), Detail: detail, OK: r.SuccessCount > 0,
-		AverageMs: float64(r.Average.Microseconds()) / 1000,
+		AverageMs: float64(r.DisplayLatency()) / float64(time.Millisecond),
 	}
 }
 

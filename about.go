@@ -8,11 +8,11 @@ import (
 // Wails builds with -buildvcs=false, so CI passes the commit this way too.
 var version = "dev"
 
-const copyrightNotice = "Copyright © 2026 MSBOOST"
+const copyrightNotice = "Copyright © 2026 GAMEBOOST"
 
 // Versions of the non-Go components, fixed by the build.
 const (
-	redirectorVersion = "4.1.0（含 MSBOOST 补丁）"
+	redirectorVersion = "4.1.0（含 GAMEBOOST 补丁）"
 	winDivertVersion  = "2.2.2-A"
 )
 

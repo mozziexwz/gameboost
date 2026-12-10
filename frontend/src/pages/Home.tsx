@@ -50,8 +50,8 @@ export function Home(props: {
     const [fixReport, setFixReport] = useState<string[]>([])
 
     const current = validConfigs.find(c => c.current)
-    const routeCount = o.mode === 'ip' ? o.targets.length : o.processes.length + (o.processFolders?.length ?? 0)
-    const canStart = !busy && o.elevated && !o.lockError && !!current && routeCount > 0 && blocking.length === 0
+    const routeCount = o.mode === 'ip' ? (o.targets ?? []).length : (o.processes ?? []).length + (o.processFolders ?? []).length
+    const canStart = !busy && !props.check.running && o.elevated && !o.lockError && !!current && routeCount > 0 && blocking.length === 0
     // Only a node that serves UDP offers the choice. While accelerating the
     // control shows what is in use, which is TCP after a UDP fallback.
     const shownTransport = st.state === 'idle' || !st.transport ? o.transport : st.transport
@@ -168,7 +168,8 @@ export function Home(props: {
                             </select>
                         )}
                     <span className="line-actions">
-                        {current?.udp && (
+                        {current?.udp && !current.tcp && <span className="badge">UDP</span>}
+                        {current?.udp && current.tcp && (
                             <div className="segmented compact" role="group" aria-label="连接方式"
                                  title={st.state !== 'idle' ? '加速中不能切换连接方式，请先停止加速' : 'UDP 连不上节点时会自动改用 TCP'}>
                                 {(['tcp', 'udp'] as Transport[]).map(t => (

@@ -6,7 +6,7 @@
 // the port, so they would leave through the other app's node; the region
 // check then fails. The launcher finds the system proxy here, has the
 // redirector divert the game's connections to it, and Server answers them in
-// its place, sending the real requests through MSBOOST.
+// its place, sending the real requests through GAMEBOOST.
 package sysproxy
 
 import (

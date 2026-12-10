@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -336,7 +337,7 @@ func newHarness(t *testing.T, mutate func(*harness)) *harness {
 	writeConfig(t, h.layout, "直连.json", exampleConfig(t))
 	settings := store.DefaultSettings()
 	settings.CurrentConfig = "直连.json"
-	settings.Processes = profiles.DefaultMapleStory().Processes
+	settings.Processes = profiles.LegacyV1Processes()
 	if err := h.layout.SaveSettings(settings); err != nil {
 		t.Fatal(err)
 	}
@@ -422,7 +423,7 @@ func TestStartStopHappyPath(t *testing.T) {
 		t.Fatalf("traffic %+v", st)
 	}
 	calls, _, _ := h.red.snapshot()
-	game := profiles.DefaultMapleStory().ProcessList()
+	game := strings.Join(profiles.LegacyV1Processes(), ";")
 	want := []string{"prepare", "add-socks5 127.0.0.1:40000 session-user-0 domain=true", "add-rule " + game, "start"}
 	if strings.Join(calls, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("calls:\n%s\nwant:\n%s", strings.Join(calls, "\n"), strings.Join(want, "\n"))
@@ -471,6 +472,13 @@ type closeFunc func() error
 
 func (f closeFunc) Close() error { return f() }
 
+type testDNSProtection struct {
+	closeFunc
+	flush func()
+}
+
+func (s testDNSProtection) FlushCache() { s.flush() }
+
 func TestIPModeUsesOnlyDestinationsAndKeepsDNSProtection(t *testing.T) {
 	h := newHarness(t, func(h *harness) {
 		h.proxies = func() []sysproxy.Endpoint {
@@ -487,18 +495,24 @@ func TestIPModeUsesOnlyDestinationsAndKeepsDNSProtection(t *testing.T) {
 	if err := h.c.SetTargets([]string{"203.0.113.6/24", "2001:db8::1"}); err != nil {
 		t.Fatal(err)
 	}
-	var started, closed bool
+	var started, flushed, closed bool
 	h.c.deps.StartDNS = func(p probe.Proxy, _ []doh.Flow) (io.Closer, error) {
 		started = p.Addr == "127.0.0.1:40000"
-		return closeFunc(func() error { closed = true; return nil }), nil
+		return testDNSProtection{
+			closeFunc: func() error { closed = true; return nil },
+			flush: func() {
+				calls, _, _ := h.red.snapshot()
+				flushed = len(calls) > 0 && calls[len(calls)-1] == "start"
+			},
+		}, nil
 	}
 	if _, err := h.c.Start(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(h.c.Shutdown)
 	h.waitFor(t, "add-rule * -> 203.0.113.0-203.0.113.255;2001:db8::1")
-	if st := h.c.Status(); !started || st.Upload == 0 || st.Download == 0 || len(st.SystemProxy) != 0 {
-		t.Fatalf("invalid session: DNS started=%v, status=%+v", started, st)
+	if st := h.c.Status(); !started || !flushed || st.Upload == 0 || st.Download == 0 || len(st.SystemProxy) != 0 {
+		t.Fatalf("invalid session: DNS started=%v, flushed after redirector=%v, status=%+v", started, flushed, st)
 	}
 	if err := h.c.SetMode(store.ModeProcess); !errors.Is(err, ErrRunning) {
 		t.Fatalf("switch mode while active: %v", err)
@@ -546,7 +560,7 @@ func TestStartRollsBackEveryStep(t *testing.T) {
 		{"broken config", func(h *harness) {
 			os.WriteFile(filepath.Join(h.layout.Configs, "直连.json"), []byte("{"), 0o644)
 		}, "节点配置 JSON 格式无效", 0, 0},
-		{"core fails", func(h *harness) { h.engErr = errors.New("MSBOOST 核心启动失败：boom") }, "核心启动失败", 0, 0},
+		{"core fails", func(h *harness) { h.engErr = errors.New("GAMEBOOST 核心启动失败：boom") }, "核心启动失败", 0, 0},
 		{"proxy config rejected", func(h *harness) { h.red.failSOCKS = true }, "socks5 rejected", 1, 1},
 		{"game rule rejected", func(h *harness) { h.red.failRuleCall = 1 }, "rule rejected", 1, 1},
 		{"interception fails", func(h *harness) { h.red.startFails = true }, "分流启动失败", 1, 1},
@@ -658,6 +672,9 @@ func TestStateGuards(t *testing.T) {
 	if err := h.c.SelectConfig("日本中转.json"); !errors.Is(err, ErrRunning) {
 		t.Fatalf("select while running: %v", err)
 	}
+	if err := h.c.DeleteConfig("日本中转.json"); !errors.Is(err, ErrRunning) {
+		t.Fatalf("delete while running: %v", err)
+	}
 	if _, err := h.c.Cleanup("x.exe"); !errors.Is(err, ErrRunning) {
 		t.Fatalf("cleanup while running: %v", err)
 	}
@@ -679,7 +696,81 @@ func TestStateGuards(t *testing.T) {
 	}
 }
 
-// ---- network check: port of Test-FullPathLatency.ps1 groups 17-20 ----
+func TestIdleCheckAndStartCannotShareTheCore(t *testing.T) {
+	h := newHarness(t, nil)
+	writeConfig(t, h.layout, "候补.json", exampleConfig(t))
+	started, resume := make(chan struct{}), make(chan struct{})
+	var unblock sync.Once
+	release := func() { unblock.Do(func() { close(resume) }) }
+	defer release()
+	h.c.deps.Checks.ExitIP = func(ctx context.Context, _ probe.Proxy) (string, error) {
+		close(started)
+		select {
+		case <-resume:
+			return "192.0.2.1", nil
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.c.Check(ctx)
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if _, err := h.c.Start(); !errors.Is(err, ErrBusy) {
+		t.Errorf("concurrent start: %v", err)
+	}
+	if _, err := h.c.Check(ctx); !errors.Is(err, ErrBusy) {
+		t.Errorf("concurrent idle check: %v", err)
+	}
+	if err := h.c.SelectConfig("候补.json"); !errors.Is(err, ErrBusy) {
+		t.Errorf("concurrent config selection: %v", err)
+	}
+	if err := h.c.DeleteConfig("直连.json"); !errors.Is(err, ErrBusy) {
+		t.Errorf("concurrent config deletion: %v", err)
+	}
+	if err := h.c.SetTransport(engine.TransportUDP); !errors.Is(err, ErrBusy) {
+		t.Errorf("concurrent transport change: %v", err)
+	}
+	release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if len(h.engines) != 1 || h.engines[0].closeCount() != 1 {
+		t.Fatalf("temporary core not exclusive or not closed: %d", len(h.engines))
+	}
+	if err := h.c.SelectConfig("候补.json"); err != nil {
+		t.Fatalf("config selection after check: %v", err)
+	}
+	if _, err := h.c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	h.c.Shutdown()
+	h.allEnginesClosed(t)
+}
+
+func TestSetProcessRulesSavesBothListsTogether(t *testing.T) {
+	h := newHarness(t, nil)
+	if err := h.c.SetProcessRules([]string{" Game.exe ", "game.exe"}, []string{`D:/Games`}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.c.SetProcessRules([]string{"Changed.exe"}, []string{`relative\folder`}); err == nil {
+		t.Fatal("invalid folder was accepted")
+	}
+	s, err := h.layout.LoadSettings()
+	if err != nil || !slices.Equal(s.Processes, []string{"Game.exe"}) || !slices.Equal(s.ProcessFolders, []string{`D:\Games`}) {
+		t.Fatalf("unexpected persisted rules: %+v, %v", s, err)
+	}
+}
+
+// ---- network check ----
 
 func samples(n int, d time.Duration) probe.Result {
 	s := make([]probe.Sample, n)
@@ -716,19 +807,20 @@ func (h *harness) fakeChecks() CheckFuncs {
 			}
 			return "198.51.100.9", nil
 		},
-		ResolveEntrance: func(address string, _ time.Duration) (string, string) {
+		ResolveEntrance: func(_ context.Context, address string) ([]net.IP, string) {
 			note("resolve " + address)
 			if currentCheckMode.dnsReason != "" {
-				return "", currentCheckMode.dnsReason
+				return nil, currentCheckMode.dnsReason
 			}
-			return address, ""
+			return []net.IP{net.ParseIP(address)}, ""
 		},
-		Entrance: func(ip string, port, count int, _ time.Duration) probe.Result {
+		Entrance: func(_ context.Context, ips []net.IP, port, count int, _ time.Duration) (net.IP, probe.Result) {
+			ip := ips[0]
 			note(fmt.Sprintf("entrance %s:%d x%d", ip, port, count))
 			if currentCheckMode.entranceFails {
-				return probe.Unavailable("目标拒绝连接")
+				return nil, probe.Unavailable("目标拒绝连接")
 			}
-			return samples(3, 165*time.Millisecond)
+			return ip, samples(3, 165*time.Millisecond)
 		},
 		WebLatency: func(_ context.Context, p probe.Proxy, url string) probe.Result {
 			note(fmt.Sprintf("exit %s via %s as %s", url, p.Addr, p.User))
@@ -873,8 +965,13 @@ func TestCheckWhileRunningReusesTheSessionCore(t *testing.T) {
 	if _, err := h.c.Start(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.c.Check(context.Background()); err != nil {
+	h.c.session.entranceIPs = []net.IP{net.ParseIP("2001:db8::1"), net.ParseIP("192.0.2.10")}
+	r, err := h.c.Check(context.Background())
+	if err != nil {
 		t.Fatal(err)
+	}
+	if strings.Contains(h.calls(), "resolve ") || r.EntranceTarget != "[2001:db8::1]:8964" {
+		t.Fatalf("check resolved the session entrance again or misformatted it: %s, %+v", h.calls(), r)
 	}
 	if len(h.engines) != 1 || h.engines[0].closeCount() != 0 {
 		t.Fatalf("engines=%d; the running core must be reused and stay open", len(h.engines))
@@ -929,7 +1026,7 @@ func TestSystemProxyTakeover(t *testing.T) {
 		}
 	})
 
-	game := profiles.DefaultMapleStory().ProcessList()
+	game := strings.Join(profiles.LegacyV1Processes(), ";")
 	if filepath.Separator == '\\' {
 		folder := filepath.Join(t.TempDir(), "Game files")
 		if err := h.c.SetProcessFolders([]string{folder}); err != nil {
@@ -988,7 +1085,7 @@ func TestSystemProxyRuleWaitsDisabledWithoutProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer h.c.Stop()
-	h.waitFor(t, "add-tcp-rule "+profiles.DefaultMapleStory().ProcessList()+" -> 127.0.0.1:1 via 2")
+	h.waitFor(t, "add-tcp-rule "+strings.Join(profiles.LegacyV1Processes(), ";")+" -> 127.0.0.1:1 via 2")
 	h.waitFor(t, "disable-rule 3")
 }
 
@@ -1104,6 +1201,9 @@ func TestStartPicksTheTransport(t *testing.T) {
 			if got := strings.Count(h.calls(), "confirm ip.sb:443 via 127.0.0.1:40000"); got != c.checks {
 				t.Fatalf("UDP preflight calls %s, want %d checks", h.calls(), c.checks)
 			}
+			if triedBackup := strings.Contains(h.calls(), "confirm 1.1.1.1:443"); triedBackup != (c.checkErr != nil) {
+				t.Fatalf("UDP preflight calls %s, backup expected=%v", h.calls(), c.checkErr != nil)
+			}
 			if triedIP := strings.Contains(h.calls(), "ip 127.0.0.1:40000"); triedIP != (c.checkErr != nil) {
 				t.Fatalf("UDP preflight calls %s, exit IP check=%v", h.calls(), triedIP)
 			}
@@ -1120,6 +1220,34 @@ func TestStartPicksTheTransport(t *testing.T) {
 			}
 			h.allEnginesClosed(t)
 		})
+	}
+}
+
+func TestUDPPreflightCanUseTheBackupTarget(t *testing.T) {
+	h := newHarness(t, func(h *harness) {
+		writeConfig(t, h.layout, "直连.json", dualConfig(t))
+	})
+	var targets []string
+	h.c.deps.Checks.ConfirmRelay = func(_ context.Context, _ probe.Proxy, host string, _ int) error {
+		targets = append(targets, host)
+		if host == exitTargetHost {
+			return context.DeadlineExceeded
+		}
+		return nil
+	}
+	h.c.deps.Checks.ExitIP = func(context.Context, probe.Proxy) (string, error) {
+		t.Fatal("exit IP fallback called after UDP was already confirmed")
+		return "", nil
+	}
+	if err := h.c.SetTransport(engine.TransportUDP); err != nil {
+		t.Fatal(err)
+	}
+	if warnings, err := h.c.Start(); err != nil || len(warnings) != 0 {
+		t.Fatalf("UDP start = %v, %v", warnings, err)
+	}
+	defer h.c.Shutdown()
+	if h.c.Status().Transport != engine.TransportUDP || strings.Join(targets, ",") != "ip.sb,1.1.1.1" {
+		t.Fatalf("transport = %s, targets = %v", h.c.Status().Transport, targets)
 	}
 }
 

@@ -1,40 +1,142 @@
 --- a/ProxyBridge.c
 +++ b/ProxyBridge.c
-@@ -663,5 +663,5 @@
- 
+@@ -662,7 +662,7 @@
+                         action = RULE_ACTION_DIRECT;
+
                      // Override PROXY to DIRECT for critical IPs and ports
 -                    if (action == RULE_ACTION_PROXY && is_broadcast_or_multicast(dest_ip))
 +                    if (action == RULE_ACTION_PROXY && is_broadcast_or_multicast(dest_ip, src_ip, addr.Network.IfIdx))
                          action = RULE_ACTION_DIRECT;
- 
-@@ -920,5 +920,5 @@
- 
+
+                     // Override PROXY to DIRECT for DHCP ports (67=server, 68=client)
+@@ -919,7 +919,7 @@
+                     action = RULE_ACTION_DIRECT;
+
                  // Override PROXY to DIRECT for criticl ips
 -                if (action == RULE_ACTION_PROXY && is_broadcast_or_multicast(orig_dest_ip))
 +                if (action == RULE_ACTION_PROXY && is_broadcast_or_multicast(orig_dest_ip, src_ip, addr.Network.IfIdx))
                      action = RULE_ACTION_DIRECT;
- 
+
+                 // only new TCP/SYN inital fist packet
+@@ -1080,6 +1080,7 @@
+             cleanup_stale_connections();
+             cleanup_stale_pid_cache();
+             cleanup_stale_dns_cache();
++            refresh_ipv4_broadcasts();
+         }
+     }
+     return 0;
+@@ -1282,6 +1283,7 @@
+     // Raise to the maximum so a burst of large packets never hits a byte cap.
+     WinDivertSetParam(windivert_handle, WINDIVERT_PARAM_QUEUE_SIZE, 33553920);
+
++    refresh_ipv4_broadcasts();
+     for (int i = 0; i < NUM_PACKET_THREADS; i++)
+     {
+         packet_thread[i] = CreateThread(NULL, 0, packet_processor, NULL, 0, NULL);
+@@ -1299,6 +1301,7 @@
+             }
+             WinDivertClose(windivert_handle);
+             windivert_handle = INVALID_HANDLE_VALUE;
++            clear_ipv4_broadcasts();
+             WaitForSingleObject(proxy_thread, INFINITE);
+             CloseHandle(proxy_thread);
+             proxy_thread = NULL;
+@@ -1377,6 +1380,7 @@
+         CloseHandle(cleanup_thread);
+         cleanup_thread = NULL;
+     }
++    clear_ipv4_broadcasts();
+
+     if (udp_relay_thread != NULL)
+     {
 --- a/pb_internal.h
 +++ b/pb_internal.h
-@@ -293,5 +293,5 @@
+@@ -292,7 +292,9 @@
+ BOOL match_domain_list(const char *domain_list, const char *domain);
  BOOL rule_has_domain_filter(const PROCESS_RULE *rule);
  BOOL match_domain_filter(const PROCESS_RULE *rule, const char *domain);
 -BOOL is_broadcast_or_multicast(UINT32 ip);
++void refresh_ipv4_broadcasts(void);
++void clear_ipv4_broadcasts(void);
 +BOOL is_broadcast_or_multicast(UINT32 ip, UINT32 src_ip, UINT32 interface_index);
  RuleAction match_rule_inner(const char *process_name, UINT32 dest_ip, UINT16 dest_port, BOOL is_udp, UINT32 *out_proxy_config_id);
  RuleAction match_rule(const char *process_name, UINT32 dest_ip, UINT16 dest_port, BOOL is_udp, UINT32 *out_proxy_config_id);
+ RuleAction match_rule_v6_inner(const char *process_name, const UINT8 dest_ip6[16], UINT16 dest_port, BOOL is_udp, UINT32 *out_proxy_config_id);
 --- a/pb_rules.c
 +++ b/pb_rules.c
-@@ -504,5 +504,5 @@
+@@ -503,7 +503,66 @@
+     return match_domain_list(rule->target_domains, domain);
  }
- 
+
 -BOOL is_broadcast_or_multicast(UINT32 ip)
++typedef struct IPV4_BROADCAST {
++    UINT32 source;
++    UINT32 destination;
++    UINT32 interface_index;
++} IPV4_BROADCAST;
++
++static SRWLOCK broadcast_lock = SRWLOCK_INIT;
++static IPV4_BROADCAST *broadcast_entries;
++static ULONG broadcast_count;
++
++static void replace_ipv4_broadcasts(IPV4_BROADCAST *entries, ULONG count)
++{
++    AcquireSRWLockExclusive(&broadcast_lock);
++    IPV4_BROADCAST *old = broadcast_entries;
++    broadcast_entries = entries;
++    broadcast_count = count;
++    ReleaseSRWLockExclusive(&broadcast_lock);
++    free(old);
++}
++
++void refresh_ipv4_broadcasts(void)
++{
++    PMIB_UNICASTIPADDRESS_TABLE table = NULL;
++    if (GetUnicastIpAddressTable(AF_INET, &table) != NO_ERROR)
++        return;
++
++    IPV4_BROADCAST *entries = NULL;
++    ULONG count = 0;
++    if (table->NumEntries != 0)
++    {
++        entries = (IPV4_BROADCAST *)calloc(table->NumEntries, sizeof(*entries));
++        if (entries == NULL)
++        {
++            FreeMibTable(table);
++            return;
++        }
++    }
++    for (ULONG i = 0; i < table->NumEntries; i++)
++    {
++        const MIB_UNICASTIPADDRESS_ROW *row = &table->Table[i];
++        // /31 and /32 have no directed broadcast. Ignore unknown prefixes.
++        if (row->OnLinkPrefixLength == 0 || row->OnLinkPrefixLength >= 31)
++            continue;
++        const UINT32 host_bits = (1u << (32 - row->OnLinkPrefixLength)) - 1u;
++        const UINT32 src = row->Address.Ipv4.sin_addr.s_addr;
++        entries[count].source = src;
++        entries[count].destination = src | htonl(host_bits);
++        entries[count].interface_index = row->InterfaceIndex;
++        count++;
++    }
++    FreeMibTable(table);
++    replace_ipv4_broadcasts(entries, count);
++}
++
++void clear_ipv4_broadcasts(void)
++{
++    replace_ipv4_broadcasts(NULL, 0);
++}
++
 +BOOL is_broadcast_or_multicast(UINT32 ip, UINT32 src_ip, UINT32 interface_index)
  {
      // note: Localhost (127.x.x.x) is now supported for proxying
-@@ -520,12 +520,23 @@
+     // This allows intercepting localhost connections for MITM scenarios
+@@ -519,15 +578,27 @@
+     if (ip == 0xFFFFFFFF)
          return TRUE;
- 
+
 -    // x.x.x.255
 -    if ((ip & 0xFF000000) == 0xFF000000)
 -        return TRUE;
@@ -42,22 +144,25 @@
      // Multicast: 224.0.0.0 - 239.255.255.255 (first octet 224-239)
      if (first_octet >= 224 && first_octet <= 239)
          return TRUE;
- 
+
 -    return FALSE;
-+    // A directed broadcast uses the sender's on-link prefix. All eligible
-+    // prefixes leave at least two host bits; /31 and /32 have no broadcast.
-+    const UINT32 dst = ntohl(ip);
-+    if ((dst & 3) != 3 || interface_index == 0)
++    // Every eligible directed broadcast has at least two set host bits.
++    if ((ntohl(ip) & 3) != 3 || interface_index == 0)
 +        return FALSE;
 +
-+    MIB_UNICASTIPADDRESS_ROW source = {0};
-+    source.Address.Ipv4.sin_family = AF_INET;
-+    source.Address.Ipv4.sin_addr.s_addr = src_ip;
-+    source.InterfaceIndex = interface_index;
-+    if (GetUnicastIpAddressEntry(&source) != NO_ERROR ||
-+        source.OnLinkPrefixLength == 0 || source.OnLinkPrefixLength >= 31)
-+        return FALSE;
-+
-+    const UINT32 host_bits = (1u << (32 - source.OnLinkPrefixLength)) - 1u;
-+    return dst == (ntohl(src_ip) | host_bits);
++    BOOL broadcast = FALSE;
++    AcquireSRWLockShared(&broadcast_lock);
++    for (ULONG i = 0; i < broadcast_count; i++)
++    {
++        const IPV4_BROADCAST *entry = &broadcast_entries[i];
++        if (entry->destination == ip && entry->source == src_ip && entry->interface_index == interface_index)
++        {
++            broadcast = TRUE;
++            break;
++        }
++    }
++    ReleaseSRWLockShared(&broadcast_lock);
++    return broadcast;
  }
+
+ // Unified rule matching function for both TCP and UDP

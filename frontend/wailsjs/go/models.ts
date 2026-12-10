@@ -139,6 +139,7 @@ export namespace main {
 	    name: string;
 	    profile: string;
 	    entrance: string;
+	    tcp: boolean;
 	    udp: boolean;
 	    error: string;
 	    current: boolean;
@@ -152,6 +153,7 @@ export namespace main {
 	        this.name = source["name"];
 	        this.profile = source["profile"];
 	        this.entrance = source["entrance"];
+	        this.tcp = source["tcp"];
 	        this.udp = source["udp"];
 	        this.error = source["error"];
 	        this.current = source["current"];
@@ -291,6 +293,20 @@ export namespace main {
 		    }
 		    return a;
 		}
+	}
+	export class ProcessRulesDTO {
+	    processes: string[];
+	    processFolders: string[];
+
+	    static createFrom(source: any = {}) {
+	        return new ProcessRulesDTO(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.processes = source["processes"];
+	        this.processFolders = source["processFolders"];
+	    }
 	}
 	
 

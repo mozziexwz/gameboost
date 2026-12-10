@@ -3,6 +3,7 @@ package probe
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -43,7 +44,11 @@ func HTTPResponseLatency(ctx context.Context, proxy Proxy, target string) Result
 			samples = append(samples, Sample{Err: "HTTP 响应检测失败：" + failureReason(err)})
 			continue
 		}
-		samples = append(samples, Sample{OK: true, Duration: elapsed})
+		if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusBadRequest {
+			samples = append(samples, Sample{OK: true, Duration: elapsed})
+		} else {
+			samples = append(samples, Sample{Err: fmt.Sprintf("HTTP %d", resp.StatusCode)})
+		}
 		// Small responses can be drained for keep-alive. The body isn't timed.
 		io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		resp.Body.Close()

@@ -26,7 +26,8 @@ export interface ConfigItem {
     name: string
     profile: string
     entrance: string
-    udp: boolean // the node also serves UDP
+    tcp: boolean
+    udp: boolean
     error: string
     current: boolean
 }
@@ -42,7 +43,7 @@ export interface Overview {
     configs: ConfigItem[]
     mode: RouteMode
     processes: string[]
-    processFolders: string[] | null
+    processFolders: string[]
     targets: string[]
     exitTarget: string
     transport: Transport // the user's choice
@@ -108,16 +109,21 @@ export interface About {
 const plain = <T>(v: unknown) => v as T
 
 export const api = {
-    overview: async () => plain<Overview>(await Go.Overview()),
+    overview: async (): Promise<Overview> => {
+        const o = plain<Overview>(await Go.Overview())
+        return {...o, processes: o.processes ?? [], processFolders: o.processFolders ?? [], targets: o.targets ?? []}
+    },
     start: async () => (await Go.Start()) ?? [],
     stop: () => Go.Stop(),
     runningProcesses: async () => (await Go.RunningProcesses()) ?? [],
     pickProcessFiles: async () => (await Go.PickProcessFiles()) ?? [],
     pickProcessFolder: () => Go.PickProcessFolder(),
-    setProcesses: (names: string[]) => Go.SetProcesses(names),
-    setProcessFolders: async (paths: string[]) => (await Go.SetProcessFolders(paths)) ?? [],
+    setProcessRules: async (names: string[], folders: string[]) => {
+        const saved = await Go.SetProcessRules(names, folders)
+        return {processes: saved.processes ?? [], processFolders: saved.processFolders ?? []}
+    },
     setMode: (mode: RouteMode) => Go.SetMode(mode),
-    setTargets: (targets: string[]) => Go.SetTargets(targets),
+    setTargets: async (targets: string[]) => (await Go.SetTargets(targets)) ?? [],
     selectConfig: (name: string) => Go.SelectConfig(name),
     pickConfigFile: () => Go.PickConfigFile(),
     importConfig: async (path: string, overwrite: boolean) =>

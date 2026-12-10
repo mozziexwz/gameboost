@@ -16,6 +16,8 @@ const (
 	ModeIP      RouteMode = "ip"
 )
 
+const maxRuleListBytes = 65536 // ProxyBridge MAX_LIST_SIZE, including the trailing NUL.
+
 // RouteRule returns the active, validated route as ProxyBridge list fields.
 // An empty active list is handled by the controller before adding a rule.
 func (s Settings) RouteRule() (processes, hosts string) {
@@ -97,8 +99,7 @@ func parseTargets(targets []string) ([]string, string, error) {
 		native = append(native, pattern)
 	}
 	hosts := strings.Join(native, ";")
-	// MAX_LIST_SIZE includes the terminator in the pinned Windows core.
-	if len(hosts) >= 65536 {
+	if len(hosts) >= maxRuleListBytes {
 		return nil, "", errors.New("目标 IP 清单过长，请合并网段或减少条目")
 	}
 	return normalized, hosts, nil

@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,15 +23,16 @@ import (
 
 // Engine is a running embedded mieru client with its local SOCKS5 endpoint.
 type Engine struct {
-	mux      *protocol.Mux
-	server   *socks5.Server
-	listener *countingListener
-	meter    *trafficMeter
-	user     string
-	password string
-	dnsFlows []doh.Flow
-	served   chan struct{}
-	stop     chan struct{}
+	mux       *protocol.Mux
+	server    *socks5.Server
+	listener  *countingListener
+	meter     *trafficMeter
+	user      string
+	password  string
+	dnsFlows  []doh.Flow
+	entrances map[string][]net.IP
+	served    chan struct{}
+	stop      chan struct{}
 
 	closeOnce sync.Once
 	closeErr  error
@@ -62,14 +65,16 @@ func Start(cfg *Config, listenPort int) (*Engine, error) {
 		return nil, err
 	}
 
-	profile, flows, err := prepareNode(cfg.Profile)
+	ctx, cancel := context.WithTimeout(context.Background(), doh.EntranceTimeout)
+	defer cancel()
+	node, err := prepareNode(ctx, cfg.Profile, doh.LookupEntrance, doh.HasIPRoute)
 	if err != nil {
 		return nil, err
 	}
 	resolver := noLocalDNS{}
-	mux, err := appctlcommon.NewClientMuxFromProfile(profile, nil, nil, resolver, nil)
+	mux, err := appctlcommon.NewClientMuxFromProfile(node.profile, nil, nil, resolver, nil)
 	if err != nil {
-		return nil, fmt.Errorf("MSBOOST 核心启动失败：%w", err)
+		return nil, fmt.Errorf("GAMEBOOST 核心启动失败：%w", err)
 	}
 	server, err := socks5.New(&socks5.Config{
 		UseProxy:    true,
@@ -93,15 +98,16 @@ func Start(cfg *Config, listenPort int) (*Engine, error) {
 	}
 
 	e := &Engine{
-		mux:      mux,
-		server:   server,
-		listener: &countingListener{TCPListener: ln},
-		meter:    newTrafficMeter(nodeTraffic),
-		dnsFlows: flows,
-		user:     user,
-		password: password,
-		served:   make(chan struct{}),
-		stop:     make(chan struct{}),
+		mux:       mux,
+		server:    server,
+		listener:  &countingListener{TCPListener: ln},
+		meter:     newTrafficMeter(nodeTraffic),
+		dnsFlows:  node.flows,
+		entrances: node.entrances,
+		user:      user,
+		password:  password,
+		served:    make(chan struct{}),
+		stop:      make(chan struct{}),
 	}
 	go func() {
 		defer close(e.served)
@@ -116,7 +122,12 @@ func Start(cfg *Config, listenPort int) (*Engine, error) {
 	return e, nil
 }
 
-func (e *Engine) DNSFlows() []doh.Flow { return e.dnsFlows }
+func (e *Engine) DNSFlows() []doh.Flow { return slices.Clone(e.dnsFlows) }
+
+// EntranceIPs returns the bootstrap candidates in dial order.
+func (e *Engine) EntranceIPs(host string) []net.IP {
+	return slices.Clone(e.entrances[strings.TrimSpace(host)])
+}
 
 // DialNode opens a stream to the Mieru server on the same transport used by
 // local SOCKS5 clients. The stream starts at the SOCKS5 request, after Mieru

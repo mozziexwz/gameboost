@@ -16,5 +16,8 @@
 | P3 | — | 导出中继端口的占用状态，或允许自定义端口 | 按需 |
 | P4 | `0002-localhost-proxy-ports.patch` | 新增 `ProxyBridge_SetLocalhostProxyPorts`：列出的本机 TCP 端口不再一律直连，可以按规则代理。启动器把 Windows 系统代理（v2rayN、Clash 等）的端口传进来，游戏发往系统代理的连接就会转到启动器自己处理，而不是交给那些软件。UDP 和其他本机端口不受影响 | 已生效（v1.0.1） |
 | P5 | `0003-impostor-bridge.patch` | 兼容会转发数据包的网络驱动（新文件 `pb_bridge.c`）。主句柄的过滤条件会跳过其他驱动注入的包（impostor），有的电脑上已建立连接的包都会被转发，转交因此失败。桥在主句柄下方（优先级 122）收取外发的 impostor TCP、UDP 包，从主句柄上方（124）重新注入，主句柄就照常按规则处理。同一个包如果带着更低的 TTL 又被收回来，桥自动关闭。另记转交过程的计数，停止时写两行汇总（`Hand-off summary`、`Bridge summary`）。转交的数据包计数只统计 IPv4，中转接收的统计包括 IPv6 | v1.1.1。测试版 dev-a634de4 已在出问题的电脑上验证（2026-10-25） |
+| P6 | `0004-ipv4-directed-broadcast.patch` | 按本机网卡前缀识别 IPv4 定向广播。启动时和每 30 秒刷新内存广播表，数据包线程读取快照；公网地址仅因末字节为 255 不会被判为广播 | 已纳入构建 |
+| P7 | `0005-dynamic-process-list.patch` | 动态保存程序和文件夹规则，单条清单最多 65535 个 UTF-8 字节。编辑时先分配完整新规则，再在锁内替换各字段 | 已纳入构建 |
+| P8 | `0006-loopback-dns-snoop.patch` | 记录 IPv4 和 IPv6 回环 UDP 53 应答中的域名映射，供进程模式的 SOCKS5 域名转发使用。分流开始监听后再刷新系统 DNS 缓存 | 已纳入构建 |
 
 规则名的哈希算法未改动，因此 `internal/redirector.FirewallRuleNames` 能同时算出自编核心和官方核心的规则名。“清理”功能会把两个都删除。

@@ -12,7 +12,6 @@ import (
 	"github.com/mozziexwz/gameboost/internal/engine"
 	"github.com/mozziexwz/gameboost/internal/logx"
 	"github.com/mozziexwz/gameboost/internal/probe"
-	"github.com/mozziexwz/gameboost/internal/profiles"
 	"github.com/mozziexwz/gameboost/internal/sysproxy"
 )
 
@@ -296,31 +295,4 @@ func systemProxyText(s sysproxy.Settings) string {
 		return "系统代理 关"
 	}
 	return strings.Join(parts, "，")
-}
-
-// RelatedProcesses picks the running programs that belong to the game: those
-// on the acceleration list and any other whose name mentions Nexon or Maple,
-// which would show a launcher update that renamed its programs. Names not on
-// the list are marked.
-func RelatedProcesses(running []string) []string {
-	listed := map[string]bool{}
-	for _, p := range profiles.DefaultMapleStory().Processes {
-		listed[strings.ToLower(p)] = true
-	}
-	var out []string
-	seen := map[string]bool{}
-	for _, name := range running {
-		key := strings.ToLower(name)
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		switch {
-		case listed[key]:
-			out = append(out, name)
-		case strings.Contains(key, "nexon") || strings.Contains(key, "maple"):
-			out = append(out, name+"（不在加速名单）")
-		}
-	}
-	return out
 }

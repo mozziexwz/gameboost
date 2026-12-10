@@ -1,6 +1,6 @@
 # 第三方组件与许可
 
-本项目整体以 GPL-3.0 发布。下列第三方组件按各自许可使用。Go 与前端依赖的完整清单将在 M3（打包发布）时由工具生成并补充到本文件。
+本项目整体以 GPL-3.0 发布。下列第三方组件按各自许可使用。发布流程用 `scripts/notices` 生成 `THIRD_PARTY_NOTICES.txt`，收录实际构建所用的依赖及许可全文。
 
 ## mieru
 
@@ -14,7 +14,7 @@
 - 来源：<https://github.com/InterceptSuite/ProxyBridge>
 - 版本：v4.1.0（commit `c9646aaa5991aecb2559141a4f944b82513d2e30`）
 - 许可：MIT
-- 使用方式：Windows 核心源码以 git 子模块引入（`third_party/ProxyBridge`），编译为 `ProxyBridgeCore.dll`；对其所做的修改记录在 `third_party/patches/`。
+- 使用方式：Windows 核心源码以 git 子模块引入（`third_party/ProxyBridge`）。构建时在源码副本中应用 GAMEBOOST 补丁并编译成 `ProxyBridgeCore.dll`。各项修改见 [ProxyBridge 补丁清单](third_party/patches/PATCHES.md)。
 
 ```text
 MIT License
@@ -49,7 +49,7 @@ SOFTWARE.
 | React / React DOM | 19.x | MIT | <https://github.com/facebook/react> |
 | Vite | 7.x | MIT | <https://github.com/vitejs/vite> |
 
-`build/windows/icon.ico` 与 `build/appicon.png` 目前是 Wails 模板自带的占位图标，正式发布前替换为 MSBOOST 图标。
+`build/windows/icon.ico` 与 `build/appicon.png` 是随 GAMEBOOST 发布的应用图标。
 
 ## WinDivert
 

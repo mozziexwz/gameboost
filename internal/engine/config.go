@@ -2,7 +2,7 @@
 // configuration, builds the client multiplexer and serves a loopback-only
 // SOCKS5 endpoint protected by per-session credentials. The wiring mirrors
 // "mieru run", so proxied traffic takes the same code path as the standalone
-// MSBOOST.exe client.
+// mieru client.
 package engine
 
 import (
@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"strings"
 
@@ -17,6 +18,8 @@ import (
 	"github.com/enfein/mieru/v3/pkg/appctl/appctlpb"
 	"github.com/enfein/mieru/v3/pkg/common"
 	"google.golang.org/protobuf/proto"
+
+	"github.com/mozziexwz/gameboost/internal/doh"
 )
 
 // Transports between the core and the node. A node that serves UDP lists a
@@ -25,6 +28,8 @@ const (
 	TransportTCP = "tcp"
 	TransportUDP = "udp"
 )
+
+var errInvalidIPv6Entrance = errors.New("不是可用的公网 IPv6 地址")
 
 // Config is a validated mieru client configuration and its active profile.
 type Config struct {
@@ -53,7 +58,15 @@ func ParseConfig(b []byte) (*Config, error) {
 		return nil, errors.New("节点配置 JSON 格式无效")
 	}
 	if err := common.UnmarshalJSON(b, client); err != nil {
-		return nil, fmt.Errorf("不是有效的 MSBOOST 节点配置：%w", err)
+		return nil, fmt.Errorf("不是有效的 GAMEBOOST 节点配置：%w", err)
+	}
+	for _, profile := range client.GetProfiles() {
+		for _, server := range profile.GetServers() {
+			host := serverHost(server)
+			if ip, err := netip.ParseAddr(host); err == nil && ip.Is6() && !doh.IsPublicIPv6Entrance(ip) {
+				return nil, fmt.Errorf("节点入口 %s %w", host, errInvalidIPv6Entrance)
+			}
+		}
 	}
 	if err := appctl.ValidateFullClientConfig(client); err != nil {
 		return nil, fmt.Errorf("配置校验失败：%w", err)
@@ -63,6 +76,13 @@ func ParseConfig(b []byte) (*Config, error) {
 		return nil, fmt.Errorf("找不到当前使用的配置方案：%w", err)
 	}
 	return &Config{Client: client, Profile: profile}, nil
+}
+
+func serverHost(server *appctlpb.ServerEndpoint) string {
+	if host := strings.TrimSpace(server.GetDomainName()); host != "" {
+		return host
+	}
+	return strings.TrimSpace(server.GetIpAddress())
 }
 
 // ParseConfigLink uses mieru's importer without modifying its own global
@@ -85,6 +105,9 @@ func ParseConfigLink(link string) (*Config, []byte, error) {
 		return nil, nil, errors.New("无法生成节点配置")
 	}
 	cfg, err := ParseConfig(b)
+	if errors.Is(err, errInvalidIPv6Entrance) {
+		return nil, nil, err
+	}
 	if err != nil {
 		return nil, nil, errors.New("节点链接校验失败")
 	}

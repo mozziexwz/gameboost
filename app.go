@@ -287,6 +287,15 @@ func (a *App) SetProcesses(names []string) ([]string, error) {
 	return a.ctl.Settings().Processes, nil
 }
 
+// SetProcessRules saves both process rule lists together.
+func (a *App) SetProcessRules(names, folders []string) (ProcessRulesDTO, error) {
+	if err := a.ctl.SetProcessRules(names, folders); err != nil {
+		return ProcessRulesDTO{}, err
+	}
+	s := a.ctl.Settings()
+	return ProcessRulesDTO{Processes: s.Processes, ProcessFolders: s.ProcessFolders}, nil
+}
+
 // PickConfigFile asks for a configuration file; "" means cancelled.
 func (a *App) PickConfigFile() (string, error) {
 	return runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{
@@ -323,19 +332,8 @@ func (a *App) finishImport(entry store.ConfigEntry, err error) (ImportResultDTO,
 	return ImportResultDTO{Name: entry.Name}, nil
 }
 
-// DeleteConfig removes a configuration; the one in use while accelerating
-// cannot be deleted.
-func (a *App) DeleteConfig(name string) error {
-	st := a.ctl.Status()
-	if st.State != app.StateIdle && strings.EqualFold(st.Config, name) {
-		return errors.New("正在使用这个配置加速，请先停止加速")
-	}
-	if err := a.layout.DeleteConfig(name); err != nil {
-		return err
-	}
-	a.log.Printf(logx.App, "已删除节点配置 %s", name)
-	return nil
-}
+// DeleteConfig removes a node configuration while idle.
+func (a *App) DeleteConfig(name string) error { return a.ctl.DeleteConfig(name) }
 
 // OpenFolder opens configs, logs or the data folder in Explorer.
 func (a *App) OpenFolder(kind string) error {
@@ -400,13 +398,7 @@ func (a *App) ExportDiagnostics() (string, error) {
 		summary = append(summary, "冲突："+c.Message)
 	}
 	summary = append(summary, app.EnvironmentLines()...)
-	settings := a.ctl.Settings()
-	if settings.Mode == store.ModeIP {
-		summary = append(summary, "代理模式：IP 模式", "目标 IP："+strings.Join(settings.Targets, "、"))
-	} else {
-		summary = append(summary, "代理模式：进程模式", "加速进程："+strings.Join(settings.Processes, "、"))
-		summary = append(summary, "运行中的加速进程："+strings.Join(a.ctl.RunningProcesses(), "、"))
-	}
+	summary = append(summary, diagnosticRuleLines(a.ctl.Settings(), a.ctl.RunningProcesses())...)
 	var buf bytes.Buffer
 	if err := writeDiagnostics(&buf, a.layout, summary); err != nil {
 		return "", err

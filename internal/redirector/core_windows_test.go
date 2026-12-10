@@ -54,6 +54,11 @@ func TestCoreABI(t *testing.T) {
 	if err := core.EditRule(other, "MapleStory.exe", "127.0.0.1;::1", "10808,7890", "*", ProtocolTCP, ActionProxy, proxyID); err != nil {
 		t.Fatalf("EditRule: %v", err)
 	}
+	if os.Getenv("MSBOOST_CORE_DLL") != "" {
+		if err := core.EditRule(other, "", "*", "*", "*", ProtocolTCP, ActionProxy, proxyID); err == nil {
+			t.Fatal("the patched DLL accepted an empty process matcher")
+		}
+	}
 	if !core.DisableRule(other) || !core.EnableRule(other) {
 		t.Fatal("DisableRule/EnableRule failed")
 	}

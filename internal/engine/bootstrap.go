@@ -3,10 +3,10 @@ package engine
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/netip"
 	"strconv"
 	"strings"
-	"time"
 
 	apicommon "github.com/enfein/mieru/v3/apis/common"
 	"github.com/enfein/mieru/v3/pkg/appctl/appctlpb"
@@ -15,65 +15,79 @@ import (
 	"github.com/mozziexwz/gameboost/internal/doh"
 )
 
-// prepareNode resolves bootstrap names before the session can intercept any
-// DNS. Copy the endpoints so reconnects keep using IPs until the next start.
-func prepareNode(original *appctlpb.ClientProfile) (*appctlpb.ClientProfile, []doh.Flow, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-	profile := proto.Clone(original).(*appctlpb.ClientProfile)
+type preparedNode struct {
+	profile   *appctlpb.ClientProfile
+	entrances map[string][]net.IP
+	flows     []doh.Flow
+}
+
+// prepareNode resolves bootstrap names before the session redirects DNS.
+// Keep one reachable endpoint per configured server, and retain the other
+// reachable addresses for direct entrance measurements while idle.
+func prepareNode(ctx context.Context, original *appctlpb.ClientProfile,
+	lookup func(context.Context, string) ([]net.IP, error), hasRoute func(context.Context, net.IP) bool,
+) (preparedNode, error) {
+	node := preparedNode{
+		profile:   proto.Clone(original).(*appctlpb.ClientProfile),
+		entrances: make(map[string][]net.IP),
+	}
 	var servers []*appctlpb.ServerEndpoint
-	var flows []doh.Flow
 	var lastErr error
 
-	for _, server := range profile.GetServers() {
-		host := server.GetDomainName()
-		if host == "" {
-			host = server.GetIpAddress()
-		}
-		ips, err := doh.LookupBootstrap(ctx, "ip", host)
+	for _, server := range node.profile.GetServers() {
+		host := serverHost(server)
+		ips, err := lookup(ctx, host)
 		if err != nil {
-			lastErr = fmt.Errorf("节点域名 %s 的加密解析失败：%w", host, err)
+			lastErr = fmt.Errorf("解析节点入口 %s 失败：%w", host, err)
 			continue
 		}
-		for _, ip := range ips {
-			addr, ok := netip.AddrFromSlice(ip)
-			if !ok {
-				continue
-			}
-			copy := proto.Clone(server).(*appctlpb.ServerEndpoint)
-			copy.DomainName = nil
-			copy.IpAddress = proto.String(addr.Unmap().String())
-			servers = append(servers, copy)
-			for _, binding := range copy.GetPortBindings() {
-				for _, port := range [...]uint16{53, 137, 443, 853, 5353, 5355} {
-					if coversPort(binding, int(port)) {
-						flows = append(flows, doh.Flow{
-							Endpoint: netip.AddrPortFrom(addr.Unmap(), port),
-							UDP:      binding.GetProtocol() == appctlpb.TransportProtocol_UDP,
-						})
-					}
+		reachable, err := doh.ReachableEntranceIPs(ctx, ips, hasRoute)
+		if err != nil {
+			lastErr = fmt.Errorf("节点入口 %s：%w", host, err)
+			continue
+		}
+		ip, _ := netip.AddrFromSlice(reachable[0])
+		ip = ip.Unmap()
+		server.DomainName = nil
+		server.IpAddress = proto.String(ip.String())
+		servers = append(servers, server)
+		node.entrances[host] = reachable
+		for _, binding := range server.GetPortBindings() {
+			for _, port := range [...]uint16{53, 137, 443, 853, 5353, 5355} {
+				if coversPort(binding, int(port)) {
+					node.flows = append(node.flows, doh.Flow{
+						Endpoint: netip.AddrPortFrom(ip, port),
+						UDP:      binding.GetProtocol() == appctlpb.TransportProtocol_UDP,
+					})
 				}
 			}
 		}
 	}
 	if len(servers) == 0 {
 		if lastErr != nil {
-			return nil, nil, lastErr
+			return preparedNode{}, lastErr
 		}
-		return nil, nil, fmt.Errorf("节点配置没有可用的地址")
+		return preparedNode{}, fmt.Errorf("节点配置没有可用的地址")
 	}
-	profile.Servers = servers
-	if d := profile.GetDialer(); d != nil {
-		ips, err := doh.LookupBootstrap(ctx, "ip", d.GetHost())
+	node.profile.Servers = servers
+	if d := node.profile.GetDialer(); d != nil {
+		ips, err := lookup(ctx, d.GetHost())
 		if err != nil {
-			return nil, nil, fmt.Errorf("节点前置代理的加密解析失败：%w", err)
+			return preparedNode{}, fmt.Errorf("解析节点前置代理失败：%w", err)
 		}
-		addr, _ := netip.AddrFromSlice(ips[0])
-		addr = addr.Unmap()
-		d.Host = proto.String(addr.String())
-		flows = append(flows, doh.Flow{Endpoint: netip.AddrPortFrom(addr, uint16(d.GetPort()))})
+		reachable, err := doh.ReachableEntranceIPs(ctx, ips, hasRoute)
+		if err != nil {
+			return preparedNode{}, fmt.Errorf("节点前置代理：%w", err)
+		}
+		addr, _ := netip.AddrFromSlice(reachable[0])
+		d.Host = proto.String(addr.Unmap().String())
+		endpoint := netip.AddrPortFrom(addr.Unmap(), uint16(d.GetPort()))
+		node.flows = append(node.flows, doh.Flow{Endpoint: endpoint})
+		if d.GetSocks5UDPAssociate() {
+			node.flows = append(node.flows, doh.Flow{Endpoint: endpoint, UDP: true})
+		}
 	}
-	return profile, flows, nil
+	return node, nil
 }
 
 func coversPort(b *appctlpb.PortBinding, port int) bool {

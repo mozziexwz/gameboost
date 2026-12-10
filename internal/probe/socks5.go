@@ -36,17 +36,13 @@ type phaseError struct {
 func (e *phaseError) Error() string { return e.err.Error() }
 func (e *phaseError) Unwrap() error { return e.err }
 
-var errTimeout = errors.New("测速请求超时")
+var (
+	errTimeout     = errors.New("测速请求超时")
+	errInvalidUTF8 = errors.New("测速回复不是有效 UTF-8")
+)
 
-// DialSOCKS5 opens a CONNECT tunnel to host:port through p. All steps share
-// deadline. A host that is not an IP literal is sent as a domain name, so the
-// proxy side resolves it (socks5h semantics). The returned connection still
-// carries deadline; callers set their own.
-func DialSOCKS5(p Proxy, host string, port int, deadline time.Time) (net.Conn, error) {
-	return DialSOCKS5Context(context.Background(), p, host, port, deadline)
-}
-
-// DialSOCKS5Context also cancels an in-progress proxy handshake.
+// DialSOCKS5Context opens a CONNECT tunnel, sending domain names to the proxy
+// for resolution. The connection keeps the handshake deadline on return.
 func DialSOCKS5Context(ctx context.Context, p Proxy, host string, port int, deadline time.Time) (net.Conn, error) {
 	d := net.Dialer{Deadline: deadline}
 	conn, err := d.DialContext(ctx, "tcp", p.Addr)

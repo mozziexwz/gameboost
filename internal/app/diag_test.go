@@ -37,9 +37,9 @@ func newTestDiag(t *testing.T) (*connDiag, *logx.Logger) {
 	t.Helper()
 	log, _ := logx.New("", 0)
 	d := newConnDiag(log)
-	d.setPrograms(profiles.DefaultMapleStory().ProcessList())
+	d.setPrograms(strings.Join(profiles.LegacyV1Processes(), ";"))
 	d.setProxy(40000, "加速")
-	d.setProxy(40001, "改由 MSBOOST 接管（系统代理）")
+	d.setProxy(40001, "改由 GAMEBOOST 接管（系统代理）")
 	return d, log
 }
 
@@ -87,7 +87,7 @@ func TestConnDiagDecisions(t *testing.T) {
 		"nexon_launcher.exe → 13.35.7.81:443 TCP，加速",
 		"NEXON_LAUNCHER.EXE → [2600:9000:21e2::1]:443 TCP IPv6，加速",
 		"nexon_launcher.exe → 192.168.43.1:53 UDP，加速",
-		"nexon_launcher.exe → 127.0.0.1:10808 TCP，改由 MSBOOST 接管（系统代理）",
+		"nexon_launcher.exe → 127.0.0.1:10808 TCP，改由 GAMEBOOST 接管（系统代理）",
 		"MapleStory.exe → 224.0.0.251:5353 UDP，直连",
 		"cefhelper.exe → 5.6.7.8:443 TCP，加速",
 	}
@@ -183,16 +183,6 @@ func TestSystemProxyText(t *testing.T) {
 		}
 	}
 }
-
-func TestRelatedProcesses(t *testing.T) {
-	got := RelatedProcesses([]string{"explorer.exe", "nexon_launcher.exe", "Nexon_Launcher.exe", "NexonUpdater.exe", "MapleStory.exe", "msedgewebview2.exe", "MapleStoryWorlds.exe"})
-	want := "nexon_launcher.exe、NexonUpdater.exe（不在加速名单）、MapleStory.exe、MapleStoryWorlds.exe（不在加速名单）"
-	if strings.Join(got, "、") != want {
-		t.Fatalf("got %q, want %q", strings.Join(got, "、"), want)
-	}
-}
-
-// ---- in the controller ----
 
 func TestStartLogsEnvironmentAndWarnings(t *testing.T) {
 	h := newHarness(t, func(h *harness) {

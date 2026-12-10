@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -92,8 +94,8 @@ type System interface {
 // CheckFuncs are the network checks; nil fields use the probe package.
 type CheckFuncs struct {
 	ExitIP          func(ctx context.Context, p probe.Proxy) (string, error)
-	ResolveEntrance func(address string, timeout time.Duration) (ip, reason string)
-	Entrance        func(ip string, port, count int, timeout time.Duration) probe.Result
+	ResolveEntrance func(ctx context.Context, address string) ([]net.IP, string)
+	Entrance        func(ctx context.Context, ips []net.IP, port, count int, timeout time.Duration) (net.IP, probe.Result)
 	WebLatency      func(ctx context.Context, p probe.Proxy, url string) probe.Result
 	NodeDNS         func(ctx context.Context, p probe.Proxy) error
 	ConfirmRelay    func(ctx context.Context, p probe.Proxy, addr string, port int) error
@@ -114,7 +116,7 @@ func (c *CheckFuncs) fillDefaults() {
 	}
 	if c.NodeDNS == nil {
 		c.NodeDNS = func(ctx context.Context, p probe.Proxy) error {
-			resolver := doh.New(proxyDialer(p))
+			resolver := doh.NewClient(doh.TunnelTiers(), proxyDialer(p))
 			defer resolver.Close()
 			_, err := resolver.LookupIP(ctx, "ip4", "example.com")
 			return err
@@ -174,7 +176,7 @@ type Status struct {
 
 // Errors the UI may want to distinguish.
 var (
-	ErrBusy        = errors.New("正在启动或停止，请稍后再试")
+	ErrBusy        = errors.New("正在启动、停止或检测，请稍后再试")
 	ErrRunning     = errors.New("加速进行中，请先停止加速")
 	ErrNotRunning  = errors.New("当前没有在加速")
 	ErrNoConfig    = errors.New("请先选择节点配置")
@@ -183,10 +185,11 @@ var (
 )
 
 type connection struct {
-	proxy     probe.Proxy
-	entrance  probe.RelayTarget
-	transport string
-	eng       CoreEngine
+	proxy       probe.Proxy
+	entrance    probe.RelayTarget
+	entranceIPs []net.IP
+	transport   string
+	eng         CoreEngine
 }
 
 type session struct {
@@ -212,6 +215,7 @@ type Controller struct {
 
 	mu        sync.Mutex
 	state     State
+	checking  bool
 	settings  store.Settings
 	session   *session
 	red       Redirector
@@ -295,12 +299,24 @@ func (c *Controller) emit() {
 	}
 }
 
+// configEditErrorLocked guards the node selection and transport while they
+// are being used by either a temporary check or an acceleration session.
+func (c *Controller) configEditErrorLocked() error {
+	if c.checking {
+		return ErrBusy
+	}
+	if c.state != StateIdle {
+		return ErrRunning
+	}
+	return nil
+}
+
 // SelectConfig makes name (a file in configs\) the configuration to use.
 func (c *Controller) SelectConfig(name string) error {
 	c.mu.Lock()
-	if c.state != StateIdle {
+	if err := c.configEditErrorLocked(); err != nil {
 		c.mu.Unlock()
-		return ErrRunning
+		return err
 	}
 	if _, err := c.deps.Layout.LoadConfig(name); err != nil {
 		c.mu.Unlock()
@@ -318,6 +334,46 @@ func (c *Controller) SelectConfig(name string) error {
 		c.emit()
 	}
 	return err
+}
+
+// DeleteConfig removes the file and clears the current selection if needed.
+func (c *Controller) DeleteConfig(name string) error {
+	c.mu.Lock()
+	changed := false
+	defer func() {
+		c.mu.Unlock()
+		if changed {
+			c.emit()
+		}
+	}()
+	if err := c.configEditErrorLocked(); err != nil {
+		return err
+	}
+
+	previous := c.settings
+	if previous.CurrentConfig != "" && strings.EqualFold(previous.CurrentConfig, name) {
+		next := previous
+		next.CurrentConfig = ""
+		// Persist the cleared selection before deleting the file so a
+		// failed settings write leaves the existing configuration usable.
+		if err := c.deps.Layout.SaveSettings(next); err != nil {
+			return err
+		}
+		c.settings = next
+		changed = true
+	}
+	if err := c.deps.Layout.DeleteConfig(name); err != nil {
+		if changed {
+			if restore := c.deps.Layout.SaveSettings(previous); restore != nil {
+				return errors.Join(err, fmt.Errorf("恢复当前配置失败：%w", restore))
+			}
+			c.settings = previous
+			changed = false
+		}
+		return err
+	}
+	c.log.Printf(logx.App, "已删除节点配置 %s", name)
+	return nil
 }
 
 // SetMode selects which list is active, keeping both lists for the next start.
@@ -358,16 +414,7 @@ func (c *Controller) SetTargets(values []string) error {
 
 // SetProcesses replaces the list that will be used at the next start.
 func (c *Controller) SetProcesses(names []string) error {
-	processes := make([]string, 0, len(names))
-	seen := make(map[string]bool)
-	for _, name := range names {
-		name = strings.ReplaceAll(strings.TrimSpace(name), "/", "\\")
-		key := strings.ToLower(name)
-		if name != "" && !seen[key] {
-			processes = append(processes, name)
-			seen[key] = true
-		}
-	}
+	processes := normalizeProcesses(names)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.state != StateIdle {
@@ -380,6 +427,20 @@ func (c *Controller) SetProcesses(names []string) error {
 	}
 	c.settings = next
 	return nil
+}
+
+func normalizeProcesses(names []string) []string {
+	processes := make([]string, 0, len(names))
+	seen := make(map[string]bool)
+	for _, name := range names {
+		name = strings.ReplaceAll(strings.TrimSpace(name), "/", "\\")
+		key := strings.ToLower(name)
+		if name != "" && !seen[key] {
+			processes = append(processes, name)
+			seen[key] = true
+		}
+	}
+	return processes
 }
 
 // SetProcessFolders saves the directories whose executables will be accelerated.
@@ -402,6 +463,27 @@ func (c *Controller) SetProcessFolders(values []string) error {
 	return nil
 }
 
+// SetProcessRules saves executable and folder rules in the same update.
+func (c *Controller) SetProcessRules(names, paths []string) error {
+	folders, err := store.NormalizeProcessFolders(paths)
+	if err != nil {
+		return err
+	}
+	processes := normalizeProcesses(names)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.state != StateIdle {
+		return ErrRunning
+	}
+	next := copySettings(c.settings)
+	next.Processes, next.ProcessFolders = processes, folders
+	if err := c.deps.Layout.SaveSettings(next); err != nil {
+		return err
+	}
+	c.settings = next
+	return nil
+}
+
 // SetTransport chooses TCP or UDP between the core and the node, for the next
 // start. A configuration without a UDP binding always uses TCP.
 func (c *Controller) SetTransport(transport string) error {
@@ -409,9 +491,9 @@ func (c *Controller) SetTransport(transport string) error {
 		return fmt.Errorf("未知的连接方式：%q", transport)
 	}
 	c.mu.Lock()
-	if c.state != StateIdle {
+	if err := c.configEditErrorLocked(); err != nil {
 		c.mu.Unlock()
-		return ErrRunning
+		return err
 	}
 	next := copySettings(c.settings)
 	next.Transport = transport
@@ -455,10 +537,14 @@ func (c *Controller) startConnection(cfg *engine.Config, transport string) (conn
 	}); ok {
 		proxy.DialNode = node.DialNode
 	}
-	return connection{proxy: proxy, entrance: probe.RelayTargetFromProfile(cfg.Profile), transport: transport, eng: eng}, nil
+	link := connection{proxy: proxy, entrance: probe.RelayTargetFromProfile(cfg.Profile), transport: transport, eng: eng}
+	if node, ok := eng.(interface{ EntranceIPs(string) []net.IP }); ok && link.entrance.Err == "" {
+		link.entranceIPs = node.EntranceIPs(link.entrance.Address)
+	}
+	return link, nil
 }
 
-// udpCheckTimeout bounds both ordinary UDP tunnel checks at startup.
+// udpCheckTimeout bounds all UDP tunnel checks at startup.
 const udpCheckTimeout = 5 * time.Second
 
 const exitTargetHost = "ip.sb"
@@ -469,16 +555,24 @@ const ExitTargetURL = "https://" + exitTargetHost + "/"
 func (c *Controller) verifyUDP(proxy probe.Proxy) error {
 	ctx, cancel := context.WithTimeout(context.Background(), udpCheckTimeout)
 	defer cancel()
-	targetCtx, cancelTarget := context.WithTimeout(ctx, udpCheckTimeout/2)
-	targetErr := c.deps.Checks.ConfirmRelay(targetCtx, proxy, exitTargetHost, 443)
-	cancelTarget()
+	confirm := func(host string, budget time.Duration) error {
+		targetCtx, cancelTarget := context.WithTimeout(ctx, budget)
+		defer cancelTarget()
+		return c.deps.Checks.ConfirmRelay(targetCtx, proxy, host, 443)
+	}
+	targetErr := confirm(exitTargetHost, udpCheckTimeout/2)
 	if targetErr == nil {
+		return nil
+	}
+	const backup = "1.1.1.1"
+	backupErr := confirm(backup, udpCheckTimeout/4)
+	if backupErr == nil {
 		return nil
 	}
 	// A slow target can outlive the preflight and never send a SOCKS reply.
 	// An ordinary HTTPS response independently verifies the same tunnel.
 	if _, err := c.deps.Checks.ExitIP(ctx, proxy); err != nil {
-		return fmt.Errorf("目标连接：%w；出口 IP：%w", targetErr, err)
+		return fmt.Errorf("%s：%w；%s：%w；出口 IP：%w", exitTargetHost, targetErr, backup, backupErr, err)
 	}
 	return nil
 }
@@ -505,6 +599,10 @@ func (c *Controller) openConnection(cfg *engine.Config, chosenTransport string, 
 // On failure every step already taken is undone in reverse order.
 func (c *Controller) Start() (warnings []string, err error) {
 	c.mu.Lock()
+	if c.checking {
+		c.mu.Unlock()
+		return nil, ErrBusy
+	}
 	switch c.state {
 	case StateRunning:
 		c.mu.Unlock()
@@ -656,7 +754,12 @@ func (c *Controller) startSession(s store.Settings) (sess *session, warnings []s
 	undo = append(undo, func() { red.DeleteRule(ruleID) })
 	var dns io.Closer
 	if c.deps.StartDNS != nil {
-		dns, err = c.deps.StartDNS(link.proxy, link.eng.DNSFlows())
+		bypass := link.eng.DNSFlows()
+		if len(link.entranceIPs) > 0 {
+			ip, _ := netip.AddrFromSlice(link.entranceIPs[0])
+			bypass = append(bypass, doh.Flow{Endpoint: netip.AddrPortFrom(ip.Unmap(), uint16(link.entrance.Port))})
+		}
+		dns, err = c.deps.StartDNS(link.proxy, bypass)
 		if err != nil {
 			return nil, nil, fmt.Errorf("无法启用 DNS 防泄露：%w", err)
 		}
@@ -669,6 +772,9 @@ func (c *Controller) startSession(s store.Settings) (sess *session, warnings []s
 			return nil, nil, errDriverUnloading
 		}
 		return nil, nil, errors.New("分流启动失败，详细原因见日志")
+	}
+	if cache, ok := dns.(interface{ FlushCache() }); ok {
+		cache.FlushCache()
 	}
 
 	if s.Mode == store.ModeProcess {
@@ -894,6 +1000,18 @@ type CheckResult struct {
 func (c *Controller) Check(ctx context.Context) (CheckResult, error) {
 	c.mu.Lock()
 	state, sess, s := c.state, c.session, copySettings(c.settings)
+	if state == StateIdle {
+		if c.checking {
+			c.mu.Unlock()
+			return CheckResult{}, ErrBusy
+		}
+		c.checking = true
+		defer func() {
+			c.mu.Lock()
+			c.checking = false
+			c.mu.Unlock()
+		}()
+	}
 	c.mu.Unlock()
 
 	var link connection
@@ -932,18 +1050,7 @@ func (c *Controller) Check(ctx context.Context) (CheckResult, error) {
 		result.ExitIP = ip
 	}
 
-	target := link.entrance
-	switch {
-	case target.Err != "":
-		result.Entrance = probe.Unavailable(target.Err)
-	default:
-		if ip, reason := checks.ResolveEntrance(target.Address, probe.AttemptTimeout); reason != "" {
-			result.Entrance = probe.Unavailable(reason)
-		} else {
-			result.EntranceTarget = fmt.Sprintf("%s:%d", ip, target.Port)
-			result.Entrance = checks.Entrance(ip, target.Port, probe.DefaultSampleCount, probe.AttemptTimeout)
-		}
-	}
+	result.EntranceTarget, result.Entrance = checks.measureEntrance(ctx, link, state == StateRunning)
 
 	result.Exit = checks.WebLatency(ctx, link.proxy, result.ExitTarget)
 	if err := <-dnsResult; err != nil {
@@ -952,6 +1059,33 @@ func (c *Controller) Check(ctx context.Context) (CheckResult, error) {
 	c.log.Printf(logx.App, "出口检测（%s）：出口 IPv4 %s，入口 %s，目标 %s %s，节点 DNS %s", strings.ToUpper(link.transport),
 		orText(result.ExitIP, result.ExitIPError), result.Entrance.Compact(), result.ExitTarget, result.Exit.Compact(), orText(result.DNSError, "正常"))
 	return result, nil
+}
+
+func (c CheckFuncs) measureEntrance(ctx context.Context, link connection, running bool) (string, probe.Result) {
+	target := link.entrance
+	if target.Err != "" {
+		return "", probe.Unavailable(target.Err)
+	}
+	ips := link.entranceIPs
+	if running {
+		// The driver redirects ordinary DNS to the node. Reuse the address
+		// selected before interception and allowed by the current session.
+		if len(ips) == 0 {
+			return "", probe.Unavailable("当前会话没有可用的入口地址")
+		}
+		ips = ips[:1]
+	} else if len(ips) == 0 {
+		var reason string
+		ips, reason = c.ResolveEntrance(ctx, target.Address)
+		if reason != "" {
+			return "", probe.Unavailable(reason)
+		}
+	}
+	ip, result := c.Entrance(ctx, ips, target.Port, probe.DefaultSampleCount, probe.AttemptTimeout)
+	if ip == nil {
+		return "", result
+	}
+	return net.JoinHostPort(ip.String(), strconv.Itoa(target.Port)), result
 }
 
 func orText(value, fallback string) string {

@@ -11,9 +11,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/mozziexwz/gameboost/internal/engine"
@@ -103,9 +105,7 @@ func (s Settings) Validate() error {
 		return err
 	}
 	s.ProcessFolders = folders
-	// The native redirector stores each rule's combined process list in a
-	// 1024-byte buffer, including the trailing NUL.
-	if len(strings.Join(s.ProcessRules(), ";")) >= 1024 {
+	if len(strings.Join(s.ProcessRules(), ";")) >= maxRuleListBytes {
 		return errors.New("加速进程和文件夹清单过长，请缩短路径或减少条目")
 	}
 	if s.Mode != ModeProcess && s.Mode != ModeIP {
@@ -144,7 +144,7 @@ func (l Layout) LoadSettings() (Settings, error) {
 		return defaults, fmt.Errorf("设置文件已损坏，已使用默认设置：%w", err)
 	}
 	if s.Version == 1 {
-		s.Processes = profiles.DefaultMapleStory().Processes
+		s.Processes = profiles.LegacyV1Processes()
 	}
 	if err := s.Validate(); err != nil {
 		return defaults, fmt.Errorf("设置无效，已使用默认设置：%w", err)
@@ -177,8 +177,9 @@ type ConfigEntry struct {
 	Path     string
 	Profile  string // active profile name
 	Entrance string // "address:port", or the reason no single entrance exists
-	UDP      bool   // the node also serves UDP, so the user may pick it
-	Err      error  // set when the file is not a valid configuration
+	TCP      bool
+	UDP      bool
+	Err      error // set when the file is not a valid configuration
 }
 
 // ErrConfigExists means an import would replace a different file.
@@ -358,9 +359,9 @@ func describeConfig(name, path string) ConfigEntry {
 func configEntry(name, path string, cfg *engine.Config) ConfigEntry {
 	entry := ConfigEntry{Name: name, Path: path}
 	entry.Profile = cfg.Profile.GetProfileName()
-	_, entry.UDP = cfg.Transports()
+	entry.TCP, entry.UDP = cfg.Transports()
 	if t := probe.RelayTargetFromProfile(cfg.Profile); t.Err == "" {
-		entry.Entrance = fmt.Sprintf("%s:%d", t.Address, t.Port)
+		entry.Entrance = net.JoinHostPort(t.Address, strconv.Itoa(t.Port))
 	} else {
 		entry.Entrance = t.Err
 	}

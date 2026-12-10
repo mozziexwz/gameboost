@@ -12,6 +12,18 @@ import (
 	"github.com/mozziexwz/gameboost/internal/store"
 )
 
+func diagnosticRuleLines(settings store.Settings, running []string) []string {
+	if settings.Mode == store.ModeIP {
+		return []string{"代理模式：IP 模式", "目标 IP：" + strings.Join(settings.Targets, "、")}
+	}
+	return []string{
+		"代理模式：进程模式",
+		"加速进程：" + strings.Join(settings.Processes, "、"),
+		"加速文件夹：" + strings.Join(settings.ProcessFolders, "、"),
+		"运行中的加速进程：" + strings.Join(running, "、"),
+	}
+}
+
 // writeDiagnostics writes a support bundle: the system summary, settings, a
 // list of proxy configurations (names and entrances only, never their
 // contents or passwords) and the launcher logs, which are masked already.

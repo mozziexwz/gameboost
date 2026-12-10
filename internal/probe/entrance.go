@@ -2,6 +2,7 @@ package probe
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -67,53 +68,74 @@ func RelayTargetFromProfile(p *appctlpb.ClientProfile) RelayTarget {
 	return RelayTarget{Address: address, Port: port}
 }
 
-// ResolveRelay returns the entrance as one IPv4 literal or a reason.
-func ResolveRelay(address string, timeout time.Duration) (string, string) {
-	if ip := net.ParseIP(address); ip != nil {
-		if v4 := ip.To4(); v4 != nil && !strings.Contains(address, ":") {
-			return v4.String(), ""
-		}
-		return "", "当前节点测速仅支持 IPv4"
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	addrs, err := doh.LookupBootstrap(ctx, "ip4", address)
-	if err != nil {
-		if ctx.Err() != nil {
-			return "", "中转域名解析超时"
-		}
-		return "", "中转域名解析失败"
-	}
-	unique := make(map[string]bool)
-	for _, a := range addrs {
-		if v4 := a.To4(); v4 != nil {
-			unique[v4.String()] = true
-		}
-	}
-	switch len(unique) {
-	case 0:
-		return "", "中转域名未解析到 IPv4 地址"
-	case 1:
-		for ip := range unique {
-			return ip, ""
-		}
-	}
-	return "", "中转域名对应多个 IPv4，无法唯一确定测试目标"
+// ResolveRelay returns the entrance candidates in dial order or a reason
+// the entrance cannot be measured.
+func ResolveRelay(ctx context.Context, address string) ([]net.IP, string) {
+	return resolveRelay(ctx, address, doh.LookupEntrance, doh.HasIPRoute)
 }
 
-// EntranceLatency measures direct TCP connect time to an IPv4 entrance.
-func EntranceLatency(ipv4 string, port, count int, timeout time.Duration) Result {
+func resolveRelay(ctx context.Context, address string, lookup func(context.Context, string) ([]net.IP, error),
+	hasRoute func(context.Context, net.IP) bool,
+) ([]net.IP, string) {
+	ctx, cancel := context.WithTimeout(ctx, doh.EntranceTimeout)
+	defer cancel()
+	addrs, err := lookup(ctx, address)
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, "中转域名解析超时"
+		}
+		return nil, "中转域名解析失败"
+	}
+	reachable, err := doh.ReachableEntranceIPs(ctx, addrs, hasRoute)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, "入口路由探测超时"
+		}
+		return nil, err.Error()
+	}
+	return reachable, ""
+}
+
+// EntranceLatency tries each address in order and measures the same endpoint
+// for all samples after the first successful TCP connection.
+func EntranceLatency(ctx context.Context, ips []net.IP, port, count int, timeout time.Duration) (net.IP, Result) {
+	if len(ips) == 0 {
+		return nil, Unavailable("没有可用的入口地址")
+	}
+	var connected net.IP
 	samples := make([]Sample, 0, count)
 	for i := 0; i < count; i++ {
-		samples = append(samples, measureTCPConnect(ipv4, port, timeout))
+		deadline := time.Now().Add(timeout)
+		if limit, ok := ctx.Deadline(); ok && limit.Before(deadline) {
+			deadline = limit
+		}
+		var sample Sample
+		for candidate, ip := range ips {
+			budget := time.Until(deadline) / time.Duration(len(ips)-candidate)
+			if budget <= 0 {
+				sample = Sample{Err: fmt.Sprintf("连接超时（%d ms）", timeout.Milliseconds())}
+				break
+			}
+			sample = measureTCPConnect(ctx, ip, port, budget)
+			if sample.OK {
+				connected = ip
+				ips = ips[candidate : candidate+1]
+				break
+			}
+		}
+		samples = append(samples, sample)
 	}
-	return NewResult(samples)
+	return connected, NewResult(samples)
 }
 
-func measureTCPConnect(ipv4 string, port int, timeout time.Duration) Sample {
+func measureTCPConnect(ctx context.Context, ip net.IP, port int, timeout time.Duration) Sample {
+	network := "tcp6"
+	if ip.To4() != nil {
+		network = "tcp4"
+	}
 	d := net.Dialer{Timeout: timeout}
 	start := time.Now()
-	conn, err := d.Dial("tcp4", net.JoinHostPort(ipv4, strconv.Itoa(port)))
+	conn, err := d.DialContext(ctx, network, net.JoinHostPort(ip.String(), strconv.Itoa(port)))
 	elapsed := time.Since(start)
 	if err != nil {
 		return Sample{Err: tcpFailureReason(err, timeout)}

@@ -8,9 +8,9 @@ export function Rules(props: {overview: Overview, refresh: () => Promise<void>})
     const ip = o.mode === 'ip'
     const [ruleType, setRuleType] = useState<'processes' | 'folders'>('processes')
     const folders = !ip && ruleType === 'folders'
-    const savedProcesses = o.processes.join('\n')
+    const savedProcesses = (o.processes ?? []).join('\n')
     const savedFolders = (o.processFolders ?? []).join('\n')
-    const savedTargets = o.targets.join('\n')
+    const savedTargets = (o.targets ?? []).join('\n')
     const [processText, setProcessText] = useState(savedProcesses)
     const [folderText, setFolderText] = useState(savedFolders)
     const [targetText, setTargetText] = useState(savedTargets)
@@ -21,17 +21,17 @@ export function Rules(props: {overview: Overview, refresh: () => Promise<void>})
     useEffect(() => setFolderText(savedFolders), [savedFolders])
     useEffect(() => setTargetText(savedTargets), [savedTargets])
 
-    const [saved, text, setText, saveRules] = ip ? [savedTargets, targetText, setTargetText, api.setTargets]
-        : folders ? [savedFolders, folderText, setFolderText, api.setProcessFolders]
-        : [savedProcesses, processText, setProcessText, api.setProcesses]
+    const [text, setText] = ip ? [targetText, setTargetText]
+        : folders ? [folderText, setFolderText] : [processText, setProcessText]
+    const dirty = ip ? targetText !== savedTargets : processText !== savedProcesses || folderText !== savedFolders
     const label = ip ? '目标 IP' : folders ? '加速文件夹' : '加速进程'
 
-    const run = async (fn: () => Promise<void>) => {
+    const run = async (fn: () => Promise<void>, reload = true) => {
         setMessage(null)
         setWorking(true)
         try {
             await fn()
-            await props.refresh()
+            if (reload) await props.refresh()
         } catch (e) {
             setMessage({kind: 'error', text: errorText(e)})
         } finally {
@@ -42,14 +42,26 @@ export function Rules(props: {overview: Overview, refresh: () => Promise<void>})
     const pick = () => run(async () => {
         const paths = folders ? [await api.pickProcessFolder()].filter(Boolean) : await api.pickProcessFiles()
         if (paths.length > 0) {
-            setText(current => [...new Set([...current.split('\n').filter(Boolean), ...paths])].join('\n'))
+            const current = text.split('\n').filter(Boolean)
+            const added = paths.filter(path => !current.includes(path))
+            if (!added.length) {
+                setMessage({kind: 'info', text: '所选条目已在清单中。'})
+                return
+            }
+            setText([...new Set([...current, ...added])].join('\n'))
+            setMessage({kind: 'info', text: '已添加到清单，请点击保存。'})
         }
-    })
+    }, false)
 
     const save = () => run(async () => {
-        const result = await saveRules(text.split('\n'))
-        setText(result.join('\n'))
-        setMessage({kind: 'info', text: `已保存${label}`})
+        if (ip) {
+            setTargetText((await api.setTargets(targetText.split('\n'))).join('\n'))
+        } else {
+            const result = await api.setProcessRules(processText.split('\n'), folderText.split('\n'))
+            setProcessText(result.processes.join('\n'))
+            setFolderText(result.processFolders.join('\n'))
+        }
+        setMessage({kind: 'info', text: ip ? '已保存目标 IP' : '已保存程序和文件夹规则'})
     })
 
     const selectRuleType = (type: 'processes' | 'folders') => {
@@ -81,13 +93,14 @@ export function Rules(props: {overview: Overview, refresh: () => Promise<void>})
                         : '每行填写一个进程名或可执行文件完整路径，支持 * 通配符。'}</p>
                 </div>
                 {message && <Banner kind={message.kind} onClose={() => setMessage(null)}>{message.text}</Banner>}
-                <textarea className="process-input" aria-label={label + '清单'} rows={4} value={text}
+                <textarea className="process-input" aria-label={label + '清单'} rows={6} value={text}
                           onChange={e => setText(e.target.value)}
                           placeholder={ip ? '203.0.113.10\n203.0.113.0/24' : folders ? 'D:\\Games\\MyGame' : 'Game.exe'}
                           spellCheck={false} disabled={!idle || working}/>
                 <div className="form-actions">
                     {!ip && <button onClick={pick} disabled={!idle || working}>{folders ? '选择文件夹…' : '选择程序…'}</button>}
-                    <button className="primary" onClick={save} disabled={!idle || working || text === saved}>保存</button>
+                    <button className="primary" onClick={save} disabled={!idle || working || !dirty}>保存</button>
+                    {dirty && <span className="unsaved small" role="status">有未保存修改</span>}
                     {!idle && <span className="muted small">停止加速后可修改分流规则。</span>}
                 </div>
             </Card>

@@ -180,7 +180,11 @@ func TestWindowsRoutingE2E(t *testing.T) {
 		if err := ctl.SetMode(store.ModeProcess); err != nil {
 			t.Fatal(err)
 		}
-		if err := ctl.SetProcesses(nil); err != nil {
+		padding := make([]string, 64)
+		for i := range padding {
+			padding[i] = "验收占位程序-" + strconv.Itoa(i) + ".exe"
+		}
+		if err := ctl.SetProcesses(padding); err != nil {
 			t.Fatal(err)
 		}
 		if err := ctl.SetProcessFolders([]string{folder}); err != nil {
@@ -346,7 +350,9 @@ func TestMieruUDPWebExit(t *testing.T) {
 		return "", errors.New("public exit-IP service unavailable in the local fixture")
 	}
 	ctl.deps.Checks.NodeDNS = func(context.Context, probe.Proxy) error { return nil }
-	ctl.deps.Checks.Entrance = func(string, int, int, time.Duration) probe.Result { return probe.Result{} }
+	ctl.deps.Checks.Entrance = func(context.Context, []net.IP, int, int, time.Duration) (net.IP, probe.Result) {
+		return nil, probe.Result{}
+	}
 	ctl.deps.Checks.WebLatency = func(ctx context.Context, p probe.Proxy, target string) probe.Result {
 		if target != "https://ip.sb/" {
 			t.Fatalf("exit check used %s", target)

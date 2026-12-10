@@ -7,7 +7,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
 	"slices"
@@ -34,7 +33,8 @@ type Session struct {
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
 	closeOnce sync.Once
-	work      chan struct{}
+	udpWork   chan struct{}
+	tcpWork   chan struct{}
 	tcp       map[uint16]uint16
 	reply     map[uint16]uint16
 	exchange  exchangeFunc
@@ -49,16 +49,16 @@ type Session struct {
 // handles restores the previous path. The lower drop handle prevents
 // plaintext fallbacks if the packet worker exits unexpectedly.
 func Start(dllPath string, servers []string, bypass []doh.Flow, dial dialFunc, log func(string, ...any)) (*Session, error) {
-	resolver := doh.New(dial)
+	if dial == nil {
+		return nil, errors.New("DNS 防泄露需要节点拨号器")
+	}
+	resolver := doh.NewClient(doh.TunnelTiers(), dial)
 	s, err := start(dllPath, servers, bypass, resolver.Exchange, dial, log)
 	if err != nil {
 		resolver.Close()
 		return nil, err
 	}
 	s.closeDoH = resolver.Close
-	if ok, _, _ := dnsFlush.Call(); ok == 0 {
-		log("DNS 已经改走节点，Windows DNS 缓存清理失败")
-	}
 	return s, nil
 }
 
@@ -69,9 +69,10 @@ func start(dllPath string, servers []string, bypass []doh.Flow, exchange exchang
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Session{
-		driver: d, ctx: ctx, cancel: cancel, exchange: exchange, dial: dial, log: log,
-		work: make(chan struct{}, 128), listeners: make(map[uint16]*net.TCPListener),
-		tcp: make(map[uint16]uint16), reply: make(map[uint16]uint16),
+		driver: d, ctx: ctx, cancel: cancel, exchange: newDNSCache(exchange).exchange, dial: dial, log: log,
+		udpWork: make(chan struct{}, 128), tcpWork: make(chan struct{}, 64),
+		listeners: make(map[uint16]*net.TCPListener),
+		tcp:       make(map[uint16]uint16), reply: make(map[uint16]uint16),
 	}
 	defer func() {
 		if err != nil {
@@ -112,12 +113,14 @@ func filters(servers []string, bypass []doh.Flow, ports map[uint16]uint16) (prim
 	servers = append(slices.Clone(servers),
 		"1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001",
 		"8.8.8.8", "8.8.4.4", "2001:4860:4860::8888", "2001:4860:4860::8844",
-		"9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9")
+		"9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9",
+		"223.5.5.5", "223.6.6.6", "2400:3200::1", "2400:3200:baba::1",
+		"1.12.12.12", "120.53.53.53")
 	hosts := make(map[string]bool)
 	var dnsHosts []string
 	for _, text := range servers {
 		ip, err := netip.ParseAddr(text)
-		if err != nil || ip.IsLoopback() || ip.IsUnspecified() {
+		if err != nil || !doh.IsPublicUnicast(ip) {
 			continue
 		}
 		predicate := ipPredicate(ip)
@@ -130,10 +133,12 @@ func filters(servers []string, bypass []doh.Flow, ports map[uint16]uint16) (prim
 	match := "(tcp.DstPort == 53 or udp.DstPort == 53 or (!loopback and (tcp.DstPort == 853 or (tcp.DstPort == 443 and " + dohHosts + "))))"
 	block := "(udp.DstPort == 137 or udp.DstPort == 5353 or udp.DstPort == 5355 or tcp.DstPort == 5355 or udp.DstPort == 853 or (!loopback and udp.DstPort == 443 and " + dohHosts + "))"
 	var except []string
+	allowed := make(map[doh.Flow]bool)
 	for _, flow := range bypass {
-		if !flow.Endpoint.IsValid() {
+		if !flow.Endpoint.IsValid() || allowed[flow] {
 			continue
 		}
+		allowed[flow] = true
 		proto := "tcp"
 		if flow.UDP {
 			proto = "udp"
@@ -211,7 +216,7 @@ func (s *Session) reflect(packet []byte, tcp int, addr address) {
 
 func (s *Session) enqueueUDP(packet []byte, udp int, body []byte, addr address) {
 	select {
-	case s.work <- struct{}{}:
+	case s.udpWork <- struct{}{}:
 	default:
 		return
 	}
@@ -219,7 +224,7 @@ func (s *Session) enqueueUDP(packet []byte, udp int, body []byte, addr address) 
 	header := slices.Clone(packet[:udp+8])
 	query := slices.Clone(body)
 	s.wg.Go(func() {
-		defer func() { <-s.work }()
+		defer func() { <-s.udpWork }()
 		reply := answer(s.ctx, s.exchange, query, true)
 		if len(reply) == 0 || s.ctx.Err() != nil {
 			return
@@ -247,9 +252,9 @@ func (s *Session) accept(ln *net.TCPListener, port uint16) {
 			return
 		}
 		select {
-		case s.work <- struct{}{}:
+		case s.tcpWork <- struct{}{}:
 			s.wg.Go(func() {
-				defer func() { <-s.work }()
+				defer func() { <-s.tcpWork }()
 				defer client.Close()
 				stop := context.AfterFunc(s.ctx, func() { client.Close() })
 				defer stop()
@@ -273,24 +278,14 @@ func (s *Session) relayEncrypted(client *net.TCPConn, port uint16) {
 	if err != nil {
 		return
 	}
-	defer up.Close()
-	stop := context.AfterFunc(s.ctx, func() { up.Close() })
-	defer stop()
-	deadline := time.Now().Add(2 * time.Minute)
-	_ = up.SetDeadline(deadline)
-	_ = client.SetDeadline(deadline)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		io.Copy(up, client)
-		if tcp, ok := up.(*net.TCPConn); ok {
-			tcp.CloseWrite()
-		}
-	}()
-	io.Copy(client, up)
-	client.Close()
-	up.Close()
-	<-done
+	relayStream(s.ctx, client, up, 2*time.Minute)
+}
+
+// FlushCache discards answers from the resolver path that just changed.
+func (s *Session) FlushCache() {
+	if ok, _, _ := dnsFlush.Call(); ok == 0 {
+		s.log("Windows DNS 缓存清理失败")
+	}
 }
 
 func (s *Session) Close() error {
@@ -303,15 +298,24 @@ func (s *Session) Close() error {
 			ln.Close()
 		}
 		s.wg.Wait()
-		for _, h := range []uintptr{s.packet, s.tailDrop, s.portDrop} {
-			if h != 0 {
-				s.driver.close.Call(h)
-			}
-		}
+		closeDNSHandles(func(h uintptr) { s.driver.close.Call(h) }, s.FlushCache, s.packet, s.tailDrop, s.portDrop)
 		if s.closeDoH != nil {
 			s.closeDoH()
 		}
 		_ = s.driver.library.Release()
 	})
 	return nil
+}
+
+func closeDNSHandles(closeHandle func(uintptr), flush func(), handles ...uintptr) {
+	hadHandles := false
+	for _, h := range handles {
+		if h != 0 {
+			closeHandle(h)
+			hadHandles = true
+		}
+	}
+	if hadHandles {
+		flush()
+	}
 }

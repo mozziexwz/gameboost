@@ -37,16 +37,33 @@ func answer(ctx context.Context, exchange exchangeFunc, request []byte, udp bool
 	if err != nil {
 		m.Header.RCode = dnsmessage.RCodeServerFailure
 	}
+	if _, edns := requestOPT(q); edns {
+		m.Additionals = []dnsmessage.Resource{responseOPT(q)}
+	}
 	wire, _ := m.Pack()
 	return wire
 }
 
-func udpLimit(q dnsmessage.Message) int {
+func requestOPT(q dnsmessage.Message) (dnsmessage.ResourceHeader, bool) {
 	for _, r := range q.Additionals {
 		if r.Header.Type == dnsmessage.TypeOPT {
-			// Fit the IPv6 minimum MTU after IP and UDP headers.
-			return min(max(int(r.Header.Class), 512), 1232)
+			return r.Header, true
 		}
+	}
+	return dnsmessage.ResourceHeader{}, false
+}
+
+func responseOPT(q dnsmessage.Message) dnsmessage.Resource {
+	req, _ := requestOPT(q)
+	var h dnsmessage.ResourceHeader
+	_ = h.SetEDNS0(udpLimit(q), 0, req.DNSSECAllowed())
+	return dnsmessage.Resource{Header: h, Body: &dnsmessage.OPTResource{}}
+}
+
+func udpLimit(q dnsmessage.Message) int {
+	if opt, ok := requestOPT(q); ok {
+		// Fit the IPv6 minimum MTU after IP and UDP headers.
+		return min(max(int(opt.Class), 512), 1232)
 	}
 	return 512
 }

@@ -94,7 +94,7 @@ export function Configs(props: {
                                 {!c.error && !c.current && (
                                     <button disabled={!idle || working} onClick={() => run(() => api.selectConfig(c.name))}>设为当前</button>
                                 )}
-                                <button className="danger-text" disabled={working || (!idle && c.current)} onClick={() => remove(c.name)}>删除</button>
+                                <button className="danger-text" disabled={!idle || working} onClick={() => remove(c.name)}>删除</button>
                             </div>
                         </li>
                     ))}

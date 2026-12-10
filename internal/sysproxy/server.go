@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-// DialFunc opens a TCP connection to host:port through MSBOOST. host may be
+// DialFunc opens a TCP connection to host:port through GAMEBOOST. host may be
 // a domain name; the node resolves it.
 type DialFunc func(ctx context.Context, host string, port int) (net.Conn, error)
 
@@ -345,7 +345,7 @@ func (s *Server) serveHTTP(c net.Conn, br *bufio.Reader) {
 func (s *Server) dialTarget(host string, port int) (net.Conn, error) {
 	target := net.JoinHostPort(host, strconv.Itoa(port))
 	if _, done := s.logged.LoadOrStore(target, true); !done && s.nLogged.Add(1) <= maxLoggedHosts {
-		s.logf("游戏经系统代理的请求已改由 MSBOOST 发出：%s", target)
+		s.logf("游戏经系统代理的请求已改由 GAMEBOOST 发出：%s", target)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
 	defer cancel()

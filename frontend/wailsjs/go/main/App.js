@@ -86,6 +86,10 @@ export function SetProcessFolders(arg1) {
   return window['go']['main']['App']['SetProcessFolders'](arg1);
 }
 
+export function SetProcessRules(arg1, arg2) {
+  return window['go']['main']['App']['SetProcessRules'](arg1, arg2);
+}
+
 export function SetProcesses(arg1) {
   return window['go']['main']['App']['SetProcesses'](arg1);
 }

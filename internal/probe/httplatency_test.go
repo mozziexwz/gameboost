@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,8 +30,25 @@ func TestHTTPResponseLatencyUsesTheSelectedProxyAndReuse(t *testing.T) {
 	if requests.Load() != 2 || socks.sessions.Load() != 1 || !proxied || r.SuccessCount != 2 {
 		t.Fatalf("wanted two HTTP responses on one proxied connection: %+v, requests=%d, connections=%d", r, requests.Load(), socks.sessions.Load())
 	}
-	if first, second := r.Samples[0].Duration, r.Samples[1].Duration; first <= second || r.displayLatency() != second {
-		t.Fatalf("wanted the fastest response: first %v, second %v, result %v", first, second, r.displayLatency())
+	if first, second := r.Samples[0].Duration, r.Samples[1].Duration; first <= second || r.DisplayLatency() != second {
+		t.Fatalf("wanted the fastest response: first %v, second %v, result %v", first, second, r.DisplayLatency())
+	}
+}
+
+func TestHTTPResponseLatencyReportsRejectedStatuses(t *testing.T) {
+	var calls atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusForbidden)
+		} else {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer origin.Close()
+	socks := startFakeSOCKS(t, "user", "fixture", pipeTo(origin.Listener.Addr().String()))
+	result := HTTPResponseLatency(context.Background(), socks.proxy(), "http://probe.invalid/")
+	if result.SuccessCount != 0 || !slices.Equal(result.Errors, []string{"HTTP 403", "HTTP 503"}) {
+		t.Fatalf("errors = %+v", result)
 	}
 }
 

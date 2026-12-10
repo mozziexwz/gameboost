@@ -14,9 +14,13 @@ GAMEBOOST 是基于 [node_launcher](https://github.com/mozziexwz/node_launcher) 
 
 ### DNS 防泄露
 
-启动加速后，WinDivert 接管本机 IPv4 和 IPv6 的 UDP/TCP 53 查询，使用当前节点访问 Cloudflare DoH。Windows 当前配置的 DNS 服务器和常见加密解析器的 TCP DoH，以及 TCP 853 上的 DoT，经节点中继。加速期间会阻止这些解析器的 QUIC 回落及局域网名称广播。节点断开时，受保护的 DNS 请求失败，停止加速会释放临时过滤器。
+启动加速后，WinDivert 接管本机 IPv4 和 IPv6 的 UDP/TCP 53 查询。查询经当前节点转发到 Cloudflare DoH，必要时回退到 Google DoH。同一查询的并发请求会合并，应答会短时缓存在本机。
 
-进程模式也分流名单内应用自行发出的 HTTPS。IP 模式按连接地址匹配，应用自带且位于 DNS 保护范围及目标清单之外的 HTTPS 连接仍按 IP 规则处理。节点域名的启动解析使用固定地址上的 HTTPS。
+已知公共 DoH 解析器及网卡配置的公网 DNS 地址，其 TCP 443 流量经节点中继，UDP 443 的 QUIC 回落会被阻止。路由器和其他私网地址的 HTTPS 管理页可按原有分流规则访问。TCP 853 上的 DoT 也经节点中继，局域网名称广播会被阻止。节点断开时，未命中缓存的受保护查询会失败。停止加速会释放临时过滤器并刷新 Windows DNS 缓存。
+
+节点域名启动时优先使用系统解析。遇到解析失败、Fake-IP 或 CGNAT 回答时，按阿里、DNSPod、Cloudflare 的梯队尝试直连 DoH。结果会过滤 Fake-IP，并按本机可达的 IPv4、IPv6 地址选路。加速中的入口测速复用当前会话的节点地址。
+
+进程模式也分流名单内应用自行发出的 HTTPS。IP 模式按连接地址匹配，应用自带且位于 DNS 保护范围及目标清单之外的 HTTPS 连接仍按 IP 规则处理。
 
 ## 构建
 

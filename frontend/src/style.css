@@ -671,6 +671,11 @@ dl.check .target {
     font-family: Consolas, "Cascadia Mono", monospace;
 }
 
+.unsaved {
+    color: #8a4f09;
+    font-weight: 600;
+}
+
 .form-actions {
     display: flex;
     align-items: center;

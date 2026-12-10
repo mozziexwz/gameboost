@@ -40,6 +40,10 @@ func TestProcessFoldersRejectInvalidRules(t *testing.T) {
 	settings := DefaultSettings()
 	settings.Processes = []string{strings.Repeat("a", 950) + ".exe"}
 	settings.ProcessFolders = []string{`C:\` + strings.Repeat("b", 100)}
+	if err := settings.Validate(); err != nil {
+		t.Fatalf("rejected a list above the old 1024 byte limit: %v", err)
+	}
+	settings.Processes = []string{strings.Repeat("长", 22_000) + ".exe"}
 	if err := settings.Validate(); err == nil {
 		t.Fatal("accepted a process and folder list that would be truncated by ProxyBridge")
 	}

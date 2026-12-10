@@ -3,6 +3,7 @@
 package dnsroute
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -11,12 +12,16 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
 
+	"github.com/enfein/mieru/v3/apis/model"
 	"golang.org/x/net/dns/dnsmessage"
 	"golang.org/x/sys/windows"
 
@@ -62,6 +67,63 @@ func TestDNSFiltersCompile(t *testing.T) {
 		if ok == 0 {
 			t.Fatalf("WinDivert filter at %d: %s (%s)", pos, windows.BytePtrToString(message), filter)
 		}
+	}
+}
+
+func TestDNSFiltersExcludePrivateDoHHosts(t *testing.T) {
+	private := []string{"192.168.1.1", "10.0.0.1", "172.16.0.1", "100.64.0.1", "198.18.0.1",
+		"127.0.0.1", "0.0.0.0", "169.254.0.1", "224.0.0.1", "fe80::1%4", "fd00::1", "ff02::1", "::1", "::"}
+	primary, dropped, _ := filters(append(slices.Clone(private), "8.8.8.8", "2606:4700::1"), nil,
+		map[uint16]uint16{51000: 53, 51001: 443, 51002: 853})
+	for _, addr := range private {
+		predicate := ipPredicate(netip.MustParseAddr(addr))
+		for _, filter := range []string{primary, dropped} {
+			if strings.Contains(filter, predicate+")") || strings.Contains(filter, predicate+" or") {
+				t.Errorf("private DNS address %s intercepted on port 443", addr)
+			}
+		}
+	}
+	for _, filter := range []string{primary, dropped} {
+		for _, want := range []string{"tcp.DstPort == 53", "udp.DstPort == 53", "ip.DstAddr == 8.8.8.8",
+			"ipv6.DstAddr == 2606:4700::1", "ip.DstAddr == 223.5.5.5"} {
+			if !strings.Contains(filter, want) {
+				t.Errorf("missing %q in %s", want, filter)
+			}
+		}
+	}
+}
+
+func TestFullTCPQueueLeavesUDPAvailable(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	received := make(chan struct{}, 1)
+	s := Session{
+		ctx: ctx, tcpWork: make(chan struct{}, 2), udpWork: make(chan struct{}, 2),
+		exchange: func(context.Context, []byte) ([]byte, error) {
+			received <- struct{}{}
+			return nil, nil
+		},
+	}
+	for range cap(s.tcpWork) {
+		s.tcpWork <- struct{}{}
+	}
+	q := makeQuery("test.gameboost.test.", 17)
+	wire, _ := q.Pack()
+	s.enqueueUDP(make([]byte, 28), 20, wire, address{})
+	s.wg.Wait()
+	select {
+	case <-received:
+	default:
+		t.Fatal("UDP query was skipped while TCP slots were full")
+	}
+}
+
+func TestClosingFiltersFlushesDNSAfterAllHandles(t *testing.T) {
+	var events []int
+	closeDNSHandles(func(h uintptr) { events = append(events, int(h)) },
+		func() { events = append(events, 0) }, 3, 5, 0, 11)
+	if !slices.Equal(events, []int{3, 5, 11, 0}) {
+		t.Fatalf("close and flush order %v", events)
 	}
 }
 
@@ -112,10 +174,10 @@ func TestWindowsDNSE2E(t *testing.T) {
 		{"udp6", "[::1]:53"}, {"tcp6", "[::1]:53"},
 		{"udp4", "192.0.2.54:53"}, {"tcp4", "192.0.2.54:53"},
 	} {
-		checkDNS(t, test.network, test.address, dnsmessage.RCodeSuccess)
+		checkDNS(t, test.network, test.address, "gameboost-e2e.test.", dnsmessage.RCodeSuccess)
 		t.Logf("%s %s 经 WinDivert 中继应答", test.network, test.address)
 	}
-	if protected.Load() < 4 || direct.Load() != 0 {
+	if protected.Load() != 1 || direct.Load() != 0 {
 		t.Fatalf("保护请求 %d，旁路请求 %d", protected.Load(), direct.Load())
 	}
 	for _, port := range []int{httpsPort, tlsPort} {
@@ -140,9 +202,10 @@ func TestWindowsDNSE2E(t *testing.T) {
 	if encrypted.Load() != 2 {
 		t.Fatalf("加密 DNS 中继命中 %d 次，预期 2 次", encrypted.Load())
 	}
+	t.Run("loopback-domain", testLoopbackDomain)
 	offline.Store(true)
-	checkDNS(t, "udp4", "127.0.0.1:53", dnsmessage.RCodeServerFailure)
-	checkDNS(t, "tcp6", "[::1]:53", dnsmessage.RCodeServerFailure)
+	checkDNS(t, "udp4", "127.0.0.1:53", "offline.test.", dnsmessage.RCodeServerFailure)
+	checkDNS(t, "tcp6", "[::1]:53", "offline.test.", dnsmessage.RCodeServerFailure)
 	if direct.Load() != 0 {
 		t.Fatalf("断线后有 %d 个请求发给原 DNS", direct.Load())
 	}
@@ -150,15 +213,130 @@ func TestWindowsDNSE2E(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	checkDNS(t, "udp4", "127.0.0.1:53", dnsmessage.RCodeSuccess)
-	checkDNS(t, "tcp6", "[::1]:53", dnsmessage.RCodeSuccess)
+	checkDNS(t, "udp4", "127.0.0.1:53", "offline.test.", dnsmessage.RCodeSuccess)
+	checkDNS(t, "tcp6", "[::1]:53", "offline.test.", dnsmessage.RCodeSuccess)
 	if direct.Load() != 2 {
 		t.Fatalf("退出后原路径没有恢复，旁路请求 %d", direct.Load())
 	}
 	t.Log("关闭防护后原 DNS 路径恢复")
 }
 
-func checkDNS(t *testing.T, network, dest string, code dnsmessage.RCode) {
+func testLoopbackDomain(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		for _, name := range redirector.FirewallRuleNames(exe) {
+			_, _ = winsys.DeleteFirewallRule(name)
+		}
+	}()
+	core, err := redirector.Load(filepath.Join(filepath.Dir(divertDLL(t)), "ProxyBridgeCore.dll"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	// This fixture exercises TCP domain forwarding only. Start before adding
+	// the SOCKS5 config so the core doesn't open a UDP association at startup.
+	if !core.Start() {
+		t.Fatal("ProxyBridge could not start alongside DNS diversion")
+	}
+	var id, rule uint32
+	defer func() {
+		core.Stop()
+		if rule != 0 {
+			core.DeleteRule(rule)
+		}
+		if id != 0 {
+			core.DeleteProxyConfig(id)
+		}
+	}()
+	id, err = core.AddProxyConfig(redirector.ProxySOCKS5, "127.0.0.1", uint16(proxy.Addr().(*net.TCPAddr).Port), "", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rule, err = core.AddRule("*", "192.0.2.19", "54680", "*", redirector.ProtocolTCP, redirector.ActionProxy, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fixture := range []struct{ family, resolver, name string }{
+		{"udp4", "127.0.0.1:53", "ipv4-loopback.gameboost.test"},
+		{"udp6", "[::1]:53", "ipv6-loopback.gameboost.test"},
+	} {
+		checkDNS(t, fixture.family, fixture.resolver, fixture.name+".", dnsmessage.RCodeSuccess)
+		func() {
+			// ProxyBridge bypasses its own PID, so the TCP client must run
+			// in a separate process.
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, exe, "-test.run=^TestDNSDomainClient$")
+			cmd.Env = append(os.Environ(), "GAMEBOOST_E2E_DNS_CLIENT=1")
+			var output bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &output, &output
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				cancel()
+				if cmd.ProcessState == nil {
+					_ = cmd.Wait()
+				}
+			}()
+			_ = proxy.SetDeadline(time.Now().Add(4 * time.Second))
+			up, err := proxy.AcceptTCP()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer up.Close()
+			_ = up.SetDeadline(time.Now().Add(2 * time.Second))
+			var greeting [2]byte
+			if _, err := io.ReadFull(up, greeting[:]); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.CopyN(io.Discard, up, int64(greeting[1])); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := up.Write([]byte{5, 0}); err != nil {
+				t.Fatal(err)
+			}
+			request, err := model.ReadSocks5Request(up)
+			if err != nil || request.DstAddr.FQDN != fixture.name {
+				t.Fatalf("%s loopback: got %v, %v, want %q", fixture.family, request, err, fixture.name)
+			}
+			if err := model.WriteSocks5Response(up, 0, model.AddrSpec{IP: net.IPv4(127, 0, 0, 1)}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := up.Write([]byte{7}); err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Wait(); err != nil {
+				t.Fatalf("child: %v: %s", err, output.String())
+			}
+		}()
+	}
+}
+
+func TestDNSDomainClient(t *testing.T) {
+	if os.Getenv("GAMEBOOST_E2E_DNS_CLIENT") != "1" {
+		t.Skip("验收子进程")
+	}
+	conn, err := net.DialTimeout("tcp4", "192.0.2.19:54680", 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var signal [1]byte
+	if _, err := io.ReadFull(conn, signal[:]); err != nil || signal[0] != 7 {
+		t.Fatalf("relay signal %v: %v", signal, err)
+	}
+}
+
+func checkDNS(t *testing.T, network, dest, name string, code dnsmessage.RCode) {
 	t.Helper()
 	conn, err := net.DialTimeout(network, dest, 2*time.Second)
 	if err != nil {
@@ -168,7 +346,7 @@ func checkDNS(t *testing.T, network, dest string, code dnsmessage.RCode) {
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 	q := dnsmessage.Message{
 		Header:    dnsmessage.Header{ID: 0xcafe, RecursionDesired: true},
-		Questions: []dnsmessage.Question{{Name: dnsmessage.MustNewName("gameboost-e2e.test."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}},
+		Questions: []dnsmessage.Question{{Name: dnsmessage.MustNewName(name), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}},
 	}
 	wire, _ := q.Pack()
 	tcp := network[:3] == "tcp"
@@ -204,7 +382,7 @@ func checkDNS(t *testing.T, network, dest string, code dnsmessage.RCode) {
 
 func fakeReply(request []byte) []byte {
 	var q dnsmessage.Message
-	if q.Unpack(request) != nil || len(q.Questions) != 1 || q.Questions[0].Name.String() != "gameboost-e2e.test." {
+	if q.Unpack(request) != nil || len(q.Questions) != 1 {
 		return nil
 	}
 	q.Header.Response = true

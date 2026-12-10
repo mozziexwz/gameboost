@@ -12,6 +12,9 @@ import (
 // DefaultSampleCount is the number of attempts per latency check.
 const DefaultSampleCount = 3
 
+// AttemptTimeout is the budget for one entrance or relay connection attempt.
+const AttemptTimeout = 2 * time.Second
+
 // Sample is one latency attempt.
 type Sample struct {
 	OK       bool
@@ -56,7 +59,8 @@ func Unavailable(reason string) Result {
 	return Result{TotalCount: DefaultSampleCount, Errors: []string{reason}}
 }
 
-func (r Result) displayLatency() time.Duration {
+// DisplayLatency returns the latency used by Compact and Detail.
+func (r Result) DisplayLatency() time.Duration {
 	elapsed := r.Average
 	if r.fastest {
 		for _, s := range r.Samples {
@@ -71,7 +75,7 @@ func (r Result) displayLatency() time.Duration {
 // Compact formats like the legacy launcher: "191 ms", "<1 ms" or "未测得：原因".
 func (r Result) Compact() string {
 	if r.SuccessCount > 0 {
-		ms := float64(r.displayLatency()) / float64(time.Millisecond)
+		ms := float64(r.DisplayLatency()) / float64(time.Millisecond)
 		if ms < 0.5 {
 			return "<1 ms"
 		}
@@ -89,7 +93,7 @@ func (r Result) Detail() string {
 	if r.fastest {
 		counts = "取最快响应，" + counts
 	}
-	ms := float64(r.displayLatency()) / float64(time.Millisecond)
+	ms := float64(r.DisplayLatency()) / float64(time.Millisecond)
 	text := fmt.Sprintf("%.1f ms（%s）", ms, counts)
 	if ms < 0.05 {
 		text = fmt.Sprintf("<0.1 ms（%s）", counts)

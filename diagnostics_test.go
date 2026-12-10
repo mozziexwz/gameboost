@@ -27,7 +27,10 @@ func TestDiagnosticsNeverContainConfigContents(t *testing.T) {
 	os.WriteFile(layout.Settings, []byte(`{"version":1}`), 0o644)
 
 	var buf bytes.Buffer
-	if err := writeDiagnostics(&buf, layout, []string{"版本：test"}); err != nil {
+	settings := store.DefaultSettings()
+	settings.ProcessFolders = []string{`C:\Games\Demo`, `D:\Game World`}
+	summary := append([]string{"版本：test"}, diagnosticRuleLines(settings, nil)...)
+	if err := writeDiagnostics(&buf, layout, summary); err != nil {
 		t.Fatal(err)
 	}
 	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
@@ -52,5 +55,8 @@ func TestDiagnosticsNeverContainConfigContents(t *testing.T) {
 	if !strings.Contains(names["configs.txt"], "直连.json　方案 default　入口 192.0.2.10:8964") ||
 		!strings.Contains(names["configs.txt"], "broken.json　无效") {
 		t.Fatalf("configs.txt:\n%s", names["configs.txt"])
+	}
+	if !strings.Contains(names["system.txt"], `加速文件夹：C:\Games\Demo、D:\Game World`) {
+		t.Fatalf("system.txt lacks process folders:\n%s", names["system.txt"])
 	}
 }

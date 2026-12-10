@@ -48,7 +48,7 @@ func main() {
 	comps = append(comps,
 		component{name: "Go", version: "runtime and standard library", url: "https://go.dev",
 			files: []string{filepath.Join(goroot, "LICENSE"), filepath.Join(goroot, "PATENTS")}},
-		component{name: "ProxyBridge", version: "4.1.0 (with MSBOOST patches)", url: "https://github.com/InterceptSuite/ProxyBridge",
+		component{name: "ProxyBridge", version: "4.1.0 (with GAMEBOOST patches)", url: "https://github.com/InterceptSuite/ProxyBridge",
 			files: []string{"third_party/ProxyBridge/LICENSE"}},
 		component{name: "WinDivert", version: "2.2.2-A", url: "https://github.com/basil00/WinDivert",
 			files: []string{*windivert}},
