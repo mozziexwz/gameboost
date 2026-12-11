@@ -211,6 +211,7 @@ type fakeSystem struct {
 	elevated    bool
 	conflicts   []Conflict
 	running     []string
+	ensureRule  func() error
 	driverStops int
 	cleanups    int
 	unloading   int // DriverUnloading answers true this many times; -1 forever
@@ -229,8 +230,14 @@ func (s *fakeSystem) DriverUnloading() bool {
 	return true
 }
 
-func (s *fakeSystem) Elevated() bool                     { return s.elevated }
-func (s *fakeSystem) Conflicts() []Conflict              { return s.conflicts }
+func (s *fakeSystem) Elevated() bool        { return s.elevated }
+func (s *fakeSystem) Conflicts() []Conflict { return s.conflicts }
+func (s *fakeSystem) EnsureRelayFirewallRule() error {
+	if s.ensureRule != nil {
+		return s.ensureRule()
+	}
+	return nil
+}
 func (s *fakeSystem) RunningProcesses([]string) []string { return s.running }
 func (s *fakeSystem) StopDriver() (string, error)        { s.driverStops++; return "STOPPED", nil }
 func (s *fakeSystem) Cleanup(string) []string            { s.cleanups++; return []string{"done"} }
@@ -496,7 +503,15 @@ func TestIPModeUsesOnlyDestinationsAndKeepsDNSProtection(t *testing.T) {
 		t.Fatal(err)
 	}
 	var started, flushed, closed bool
+	var firewallReady bool
+	h.sys.ensureRule = func() error {
+		firewallReady = true
+		return nil
+	}
 	h.c.deps.StartDNS = func(p probe.Proxy, _ []doh.Flow) (io.Closer, error) {
+		if !firewallReady {
+			t.Fatal("DNS listener started before the firewall allow rule")
+		}
 		started = p.Addr == "127.0.0.1:40000"
 		return testDNSProtection{
 			closeFunc: func() error { closed = true; return nil },
@@ -523,6 +538,24 @@ func TestIPModeUsesOnlyDestinationsAndKeepsDNSProtection(t *testing.T) {
 	if len(h.c.Settings().Processes) == 0 {
 		t.Fatal("process list lost when switching mode")
 	}
+}
+
+func TestFirewallRuleFailurePreventsOpeningDNSAndRedirector(t *testing.T) {
+	h := newHarness(t, nil)
+	wantErr := errors.New("firewall rule unavailable")
+	h.sys.ensureRule = func() error { return wantErr }
+	h.c.deps.StartDNS = func(probe.Proxy, []doh.Flow) (io.Closer, error) {
+		t.Fatal("failed firewall setup still opened DNS listeners")
+		return nil, nil
+	}
+	if _, err := h.c.Start(); !errors.Is(err, wantErr) {
+		t.Fatalf("start: got %v, want %v", err, wantErr)
+	}
+	calls, rules, proxies := h.red.snapshot()
+	if rules != 0 || proxies != 0 || strings.Contains(strings.Join(calls, "|"), "|start") {
+		t.Fatalf("failed firewall setup left interception active: %v", calls)
+	}
+	h.allEnginesClosed(t)
 }
 
 func TestDNSProtectionFailureRollsBack(t *testing.T) {
@@ -1087,6 +1120,19 @@ func TestSystemProxyRuleWaitsDisabledWithoutProxy(t *testing.T) {
 	defer h.c.Stop()
 	h.waitFor(t, "add-tcp-rule "+strings.Join(profiles.LegacyV1Processes(), ";")+" -> 127.0.0.1:1 via 2")
 	h.waitFor(t, "disable-rule 3")
+}
+
+func TestFixConflictRequiresElevation(t *testing.T) {
+	h := newHarness(t, nil)
+	h.sys.elevated = false
+	h.sys.conflicts = []Conflict{{Message: "ProxyBridge", Blocking: true, Fix: "proxybridge"}}
+	report, err := h.c.FixConflict("proxybridge")
+	if err == nil || !strings.Contains(err.Error(), "管理员身份") || len(report) != 0 {
+		t.Fatalf("unprivileged fix: %v, %v", report, err)
+	}
+	if len(h.sys.conflicts) != 1 {
+		t.Fatal("an unprivileged fix reached the system repair")
+	}
 }
 
 func TestFixConflictOnlyWhileIdle(t *testing.T) {

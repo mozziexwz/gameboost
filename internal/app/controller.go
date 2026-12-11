@@ -77,6 +77,7 @@ type Conflict struct {
 type System interface {
 	Elevated() bool
 	Conflicts() []Conflict
+	EnsureRelayFirewallRule() error
 	RunningProcesses(names []string) []string
 	// StopDriver stops the packet driver service and reports its state.
 	StopDriver() (string, error)
@@ -215,7 +216,7 @@ type Controller struct {
 
 	mu        sync.Mutex
 	state     State
-	checking  bool
+	idleBusy  bool
 	settings  store.Settings
 	session   *session
 	red       Redirector
@@ -300,9 +301,9 @@ func (c *Controller) emit() {
 }
 
 // configEditErrorLocked guards the node selection and transport while they
-// are being used by either a temporary check or an acceleration session.
+// are being used by an idle operation or an acceleration session.
 func (c *Controller) configEditErrorLocked() error {
-	if c.checking {
+	if c.idleBusy {
 		return ErrBusy
 	}
 	if c.state != StateIdle {
@@ -599,7 +600,7 @@ func (c *Controller) openConnection(cfg *engine.Config, chosenTransport string, 
 // On failure every step already taken is undone in reverse order.
 func (c *Controller) Start() (warnings []string, err error) {
 	c.mu.Lock()
-	if c.checking {
+	if c.idleBusy {
 		c.mu.Unlock()
 		return nil, ErrBusy
 	}
@@ -752,6 +753,11 @@ func (c *Controller) startSession(s store.Settings) (sess *session, warnings []s
 	}
 	rules = append(rules, ruleID)
 	undo = append(undo, func() { red.DeleteRule(ruleID) })
+	// The DNS relay also binds to the local interfaces, so the allow rule
+	// must be ready before StartDNS, as well as before the redirector starts.
+	if err := sys.EnsureRelayFirewallRule(); err != nil {
+		return nil, nil, err
+	}
 	var dns io.Closer
 	if c.deps.StartDNS != nil {
 		bypass := link.eng.DNSFlows()
@@ -949,12 +955,10 @@ func (c *Controller) RunningProcesses() []string {
 // Cleanup removes what the launcher may leave on the system. It refuses to
 // run while accelerating.
 func (c *Controller) Cleanup(exePath string) ([]string, error) {
-	c.mu.Lock()
-	idle := c.state == StateIdle
-	c.mu.Unlock()
-	if !idle {
-		return nil, ErrRunning
+	if err := c.beginIdleMaintenance(); err != nil {
+		return nil, err
 	}
+	defer c.endIdleOperation()
 	report := c.deps.System.Cleanup(exePath)
 	for _, line := range report {
 		c.log.Printf(logx.App, "清理：%s", line)
@@ -965,12 +969,13 @@ func (c *Controller) Cleanup(exePath string) ([]string, error) {
 // FixConflict resolves a conflict that the launcher can resolve itself, such
 // as stopping the official ProxyBridge. Only while idle.
 func (c *Controller) FixConflict(fix string) ([]string, error) {
-	c.mu.Lock()
-	idle := c.state == StateIdle
-	c.mu.Unlock()
-	if !idle {
-		return nil, ErrRunning
+	if !c.deps.System.Elevated() {
+		return nil, errors.New("请以管理员身份运行 GAMEBOOST 后再处理冲突")
 	}
+	if err := c.beginIdleMaintenance(); err != nil {
+		return nil, err
+	}
+	defer c.endIdleOperation()
 	report, err := c.deps.System.FixConflict(fix)
 	for _, line := range report {
 		c.log.Printf(logx.App, "处理冲突：%s", line)
@@ -979,6 +984,22 @@ func (c *Controller) FixConflict(fix string) ([]string, error) {
 		c.log.Printf(logx.App, "处理冲突失败：%v", err)
 	}
 	return report, err
+}
+
+func (c *Controller) beginIdleMaintenance() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.configEditErrorLocked(); err != nil {
+		return err
+	}
+	c.idleBusy = true
+	return nil
+}
+
+func (c *Controller) endIdleOperation() {
+	c.mu.Lock()
+	c.idleBusy = false
+	c.mu.Unlock()
 }
 
 // CheckResult holds independent observations of the node and the exit path.
@@ -1001,16 +1022,12 @@ func (c *Controller) Check(ctx context.Context) (CheckResult, error) {
 	c.mu.Lock()
 	state, sess, s := c.state, c.session, copySettings(c.settings)
 	if state == StateIdle {
-		if c.checking {
+		if c.idleBusy {
 			c.mu.Unlock()
 			return CheckResult{}, ErrBusy
 		}
-		c.checking = true
-		defer func() {
-			c.mu.Lock()
-			c.checking = false
-			c.mu.Unlock()
-		}()
+		c.idleBusy = true
+		defer c.endIdleOperation()
 	}
 	c.mu.Unlock()
 

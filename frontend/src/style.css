@@ -198,8 +198,6 @@ select {
     }
 }
 
-/* ---- switch ---- */
-
 /* ---- shell ---- */
 
 /* Netch-like window: tabs across the top, the page, then a status bar. */
@@ -312,6 +310,9 @@ select {
 
 .status-right {
     flex-shrink: 0;
+    max-width: 180px;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
 /* A live value keeps the width of its widest text (Steady in components). */
@@ -507,6 +508,11 @@ select {
     gap: 10px;
 }
 
+.line-actions .badge {
+    margin-left: 0;
+    vertical-align: 0;
+}
+
 /* Pinned to the bottom so the start button stays in view when banners push
    the page past the window. It reaches into .content's bottom padding. */
 .home-foot {
@@ -665,9 +671,20 @@ dl.check .target {
 
 /* ---- forms ---- */
 
+.rules-card {
+    gap: 6px;
+}
+
+.rules-card .banner {
+    min-height: 0;
+    overflow: auto;
+}
+
 .process-input {
     width: 100%;
-    resize: vertical;
+    flex: 1;
+    min-height: 76px;
+    resize: none;
     font-family: Consolas, "Cascadia Mono", monospace;
 }
 
@@ -681,12 +698,10 @@ dl.check .target {
     align-items: center;
     flex-wrap: wrap;
     gap: 8px;
-    margin-top: 8px;
 }
 
 .link-import {
-    padding: 12px;
-    margin-bottom: 12px;
+    padding: 8px 10px;
     background: var(--soft);
     border-radius: 8px;
     display: grid;
@@ -708,7 +723,6 @@ dl.check .target {
 
 .link-import .form-actions {
     grid-column: 1 / -1;
-    margin-top: 0;
 }
 
 .route-choice {

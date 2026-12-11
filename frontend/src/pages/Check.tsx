@@ -24,6 +24,8 @@ export function checkLabel(c: CheckState) {
 // failed in one word.
 export function shortResult(r: Result) {
     if (r.ok) return r.text
+    if (r.text.includes('没有可用的 IPv6')) return '无 IPv6'
+    if (r.text.includes('没有可用的 IPv4')) return '无 IPv4'
     return r.text.includes('超时') ? '超时' : '失败'
 }
 

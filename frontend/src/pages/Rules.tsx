@@ -2,8 +2,9 @@ import {useEffect, useState} from 'react'
 import {api, errorText, Overview} from '../api'
 import {Banner, Card} from '../components'
 
-export function Rules(props: {overview: Overview, refresh: () => Promise<void>}) {
+export function Rules(props: {overview: Overview, refresh: () => Promise<void>, onDirtyChange: (dirty: boolean) => void}) {
     const o = props.overview
+    const {onDirtyChange} = props
     const idle = o.status.state === 'idle'
     const ip = o.mode === 'ip'
     const [ruleType, setRuleType] = useState<'processes' | 'folders'>('processes')
@@ -23,8 +24,15 @@ export function Rules(props: {overview: Overview, refresh: () => Promise<void>})
 
     const [text, setText] = ip ? [targetText, setTargetText]
         : folders ? [folderText, setFolderText] : [processText, setProcessText]
-    const dirty = ip ? targetText !== savedTargets : processText !== savedProcesses || folderText !== savedFolders
+    const processesDirty = processText !== savedProcesses
+    const foldersDirty = folderText !== savedFolders
+    const dirty = ip ? targetText !== savedTargets : processesDirty || foldersDirty
     const label = ip ? '目标 IP' : folders ? '加速文件夹' : '加速进程'
+
+    useEffect(() => {
+        onDirtyChange(dirty)
+        return () => onDirtyChange(false)
+    }, [dirty, onDirtyChange])
 
     const run = async (fn: () => Promise<void>, reload = true) => {
         setMessage(null)
@@ -70,8 +78,8 @@ export function Rules(props: {overview: Overview, refresh: () => Promise<void>})
     }
 
     return (
-        <div className="page">
-            <Card title={ip ? '目标 IP' : '进程规则'} actions={
+        <div className="page fill">
+            <Card className="fill rules-card" title={ip ? '目标 IP' : '进程规则'} actions={
                 <div className="segmented compact" role="group" aria-label="代理模式">
                     <button className={!ip ? 'on' : ''} aria-pressed={!ip} disabled={!idle || working}
                             onClick={() => run(() => api.setMode('process'))}>进程模式</button>
@@ -83,9 +91,9 @@ export function Rules(props: {overview: Overview, refresh: () => Promise<void>})
                     {!ip && (
                         <div className="segmented compact" role="group" aria-label="进程规则类型">
                             <button className={!folders ? 'on' : ''} aria-pressed={!folders} disabled={working}
-                                    onClick={() => selectRuleType('processes')}>程序</button>
+                                    onClick={() => selectRuleType('processes')}>程序{processesDirty && ' *'}</button>
                             <button className={folders ? 'on' : ''} aria-pressed={folders} disabled={working}
-                                    onClick={() => selectRuleType('folders')}>文件夹</button>
+                                    onClick={() => selectRuleType('folders')}>文件夹{foldersDirty && ' *'}</button>
                         </div>
                     )}
                     <p className="muted">{ip ? '每行填写一个目标 IPv4、IPv6 或 CIDR 网段。'
@@ -93,7 +101,7 @@ export function Rules(props: {overview: Overview, refresh: () => Promise<void>})
                         : '每行填写一个进程名或可执行文件完整路径，支持 * 通配符。'}</p>
                 </div>
                 {message && <Banner kind={message.kind} onClose={() => setMessage(null)}>{message.text}</Banner>}
-                <textarea className="process-input" aria-label={label + '清单'} rows={6} value={text}
+                <textarea className="process-input" aria-label={label + '清单'} rows={3} value={text}
                           onChange={e => setText(e.target.value)}
                           placeholder={ip ? '203.0.113.10\n203.0.113.0/24' : folders ? 'D:\\Games\\MyGame' : 'Game.exe'}
                           spellCheck={false} disabled={!idle || working}/>

@@ -6,6 +6,7 @@ export function Configs(props: {
     overview: Overview
     refresh: () => Promise<void>
     confirm: (title: string, message: string, confirm: string, danger?: boolean) => Promise<boolean>
+    checking: boolean
 }) {
     const o = props.overview
     const idle = o.status.state === 'idle'
@@ -14,6 +15,7 @@ export function Configs(props: {
     const [name, setName] = useState('')
     const [link, setLink] = useState('')
     const [working, setWorking] = useState(false)
+    const locked = !idle || props.checking || working
 
     const run = async (fn: () => Promise<void>) => {
         setMessage(null)
@@ -88,17 +90,19 @@ export function Configs(props: {
                                 </div>
                                 {c.error
                                     ? <div className="bad small">无效：{c.error}</div>
-                                    : <div className="muted small">入口 {c.entrance}{c.udp && ' · 支持 UDP'}</div>}
+                                    : <div className="muted small">入口 {c.entrance}{c.udp && (c.tcp ? ' · 支持 UDP' : ' · 仅 UDP')}</div>}
                             </div>
                             <div className="config-actions">
                                 {!c.error && !c.current && (
-                                    <button disabled={!idle || working} onClick={() => run(() => api.selectConfig(c.name))}>设为当前</button>
+                                    <button disabled={locked} onClick={() => run(() => api.selectConfig(c.name))}>设为当前</button>
                                 )}
-                                <button className="danger-text" disabled={!idle || working} onClick={() => remove(c.name)}>删除</button>
+                                <button className="danger-text" disabled={locked} onClick={() => remove(c.name)}>删除</button>
                             </div>
                         </li>
                     ))}
                 </ul>
+                {!idle && <p className="muted small">加速中不能切换或删除配置。</p>}
+                {idle && props.checking && <p className="muted small">出口检测中不能切换或删除配置。</p>}
             </Card>
         </div>
     )

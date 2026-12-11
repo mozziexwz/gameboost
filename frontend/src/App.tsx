@@ -52,7 +52,7 @@ function StatusBar(props: {overview: Overview | null}) {
     const st = props.overview?.status
     useClock(st?.state === 'running')
     const current = props.overview?.configs.find(c => c.current)
-    const config = (current?.name ?? '').replace(/\.json$/i, '')
+    const config = (st?.config || current?.name || '').replace(/\.json$/i, '')
     let left: ReactNode = <span>正在加载…</span>
     if (st?.state === 'running') {
         left = <>
@@ -67,7 +67,7 @@ function StatusBar(props: {overview: Overview | null}) {
     return (
         <footer className="statusbar">
             <div className="status-left">{left}</div>
-            <div className="status-right">{config}</div>
+            <div className="status-right" title={config}>{config}</div>
         </footer>
     )
 }
@@ -83,6 +83,8 @@ export default function App() {
     const [checking, setChecking] = useState(false)
     const [checkError, setCheckError] = useState('')
     const [checkedFor, setCheckedFor] = useState('')
+    const rulesDirty = useRef(false)
+    const setRulesDirty = useCallback((dirty: boolean) => { rulesDirty.current = dirty }, [])
     const lastState = useRef<State | null>(null)
     const noticeId = useRef(0)
     const refreshing = useRef<Promise<void> | null>(null)
@@ -169,7 +171,9 @@ export default function App() {
         run: runCheck,
     }
 
-    const go = (p: Page) => {
+    const go = async (p: Page) => {
+        if (page === 'rules' && p !== page && rulesDirty.current &&
+            !await confirm('未保存的修改', '分流规则有未保存的修改，切换页面会丢失这些修改。确定离开吗？', '放弃并离开', true)) return
         setPage(p)
         refresh()
     }
@@ -182,13 +186,13 @@ export default function App() {
                                 goConfigs={() => go('configs')} goCheck={() => go('check')} goRules={() => go('rules')}/>
                 break
             case 'configs':
-                content = <Configs overview={overview} refresh={refresh} confirm={confirm}/>
+                content = <Configs overview={overview} refresh={refresh} confirm={confirm} checking={checking}/>
                 break
             case 'check':
                 content = <CheckPage overview={overview} check={checkState}/>
                 break
             case 'rules':
-                content = <Rules overview={overview} refresh={refresh}/>
+                content = <Rules overview={overview} refresh={refresh} onDirtyChange={setRulesDirty}/>
                 break
             case 'logs':
                 content = <Logs lines={logs}/>

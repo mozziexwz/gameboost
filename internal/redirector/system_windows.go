@@ -3,10 +3,10 @@
 package redirector
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
-	"sync"
 	"time"
 	"unicode/utf16"
 	"unsafe"
@@ -160,46 +160,62 @@ func stateName(state uint32) string {
 	return fmt.Sprintf("STATE_%d", state)
 }
 
-// RelayPortConflicts lists ProxyBridge relay ports that another program
-// already holds (typically a running official ProxyBridge). Only the TCP
-// relay can be probed this way: the UDP relay binds with SO_REUSEADDR, so a
-// second bind succeeds even while another instance owns the port. Every
-// ProxyBridge instance listens on the TCP relay, so it still reveals one.
+// RelayPortConflicts finds existing TCP relay listeners without creating a
+// socket. Binding a wildcard listener for a probe can trigger Windows Firewall.
 func RelayPortConflicts() []string { return portConflicts(relayTCPPort) }
 
-// probeMu serializes probes: two concurrent probes in this process would
-// find each other's listener and report the port as busy.
-var probeMu sync.Mutex
+var getExtendedTCPTable = windows.NewLazySystemDLL("iphlpapi.dll").NewProc("GetExtendedTcpTable")
+
+const tcpTableOwnerPIDListener = 3
 
 func portConflicts(port int) []string {
-	probeMu.Lock()
-	defer probeMu.Unlock()
+	// The MIB_TCPTABLE_OWNER_PID and MIB_TCP6TABLE_OWNER_PID tables each
+	// start with a DWORD count. Their row layouts differ by address family.
+	tables := [...]struct {
+		family    uintptr
+		rowSize   int
+		addrStart int
+		addrLen   int
+		portStart int
+	}{
+		{windows.AF_INET, 24, 4, net.IPv4len, 8},
+		{windows.AF_INET6, 56, 0, net.IPv6len, 20},
+	}
 	var busy []string
-	for _, network := range []string{"tcp4", "tcp6"} {
-		host := "0.0.0.0"
-		if network == "tcp6" {
-			host = "::"
-		}
-		ln, err := net.Listen(network, net.JoinHostPort(host, fmt.Sprint(port)))
-		if err != nil {
-			if network == "tcp6" && !hasIPv6() {
-				continue
-			}
-			busy = append(busy, fmt.Sprintf("TCP %d（%s）", port, host))
+	for _, table := range tables {
+		data := tcpListenerTable(table.family)
+		if len(data) < 4 {
 			continue
 		}
-		ln.Close()
+		count := binary.LittleEndian.Uint32(data[:4])
+		rows := data[4:]
+		for i := uint32(0); i < count && len(rows) >= table.rowSize; i++ {
+			row := rows[:table.rowSize]
+			if int(binary.BigEndian.Uint16(row[table.portStart:])) == port {
+				host := net.IP(row[table.addrStart : table.addrStart+table.addrLen])
+				busy = append(busy, fmt.Sprintf("TCP %d（%s）", port, host))
+				break
+			}
+			rows = rows[table.rowSize:]
+		}
 	}
 	return busy
 }
 
-func hasIPv6() bool {
-	ln, err := net.Listen("tcp6", "[::1]:0")
-	if err != nil {
-		return false
+func tcpListenerTable(family uintptr) []byte {
+	size := uint32(4096)
+	for range 3 {
+		buf := make([]byte, size)
+		result, _, _ := getExtendedTCPTable.Call(uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(unsafe.Pointer(&size)), 0, family, tcpTableOwnerPIDListener, 0)
+		if result == 0 {
+			return buf
+		}
+		if result != uintptr(windows.ERROR_INSUFFICIENT_BUFFER) || size <= uint32(len(buf)) {
+			break
+		}
 	}
-	ln.Close()
-	return true
+	return nil
 }
 
 // Prefixes of the inbound firewall rule the core adds for its host program:
@@ -211,7 +227,7 @@ const (
 
 // FirewallRuleNames lists the rule names the core may have added for the
 // executable at exePath, patched build first. The suffix is the FNV-1a hash
-// of the ASCII-lower-cased UTF-16 path (fw_ensure_thread in ProxyBridge.c).
+// of the ASCII-lower-cased UTF-16 path (fw_ensure_rule in ProxyBridge.c).
 func FirewallRuleNames(exePath string) []string {
 	h := uint32(2166136261)
 	for _, c := range utf16.Encode([]rune(exePath)) {

@@ -54,12 +54,11 @@ func main() {
 	a := NewApp(layout, log, rt, exe)
 	err = wails.Run(&options.App{
 		Title:            "GAMEBOOST",
-		Width:            800,
-		Height:           480,
-		MinWidth:         760,
-		MinHeight:        420,
+		Width:            776,
+		Height:           337,
+		DisableResize:    true,
 		AssetServer:      &assetserver.Options{Assets: assets},
-		BackgroundColour: &options.RGBA{R: 246, G: 247, B: 249, A: 1},
+		BackgroundColour: &options.RGBA{R: 250, G: 249, B: 247, A: 1},
 		OnStartup:        a.startup,
 		OnBeforeClose:    a.beforeClose,
 		OnShutdown:       a.shutdown,

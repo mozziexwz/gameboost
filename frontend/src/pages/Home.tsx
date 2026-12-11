@@ -3,8 +3,17 @@ import {api, errorText, Overview, RouteMode, Transport} from '../api'
 import {Banner, Spinner} from '../components'
 import {canCheck, CheckState, checkLabel, shortResult} from './Check'
 
-const fixLabels: Record<string, string> = {
-    proxybridge: '停止 ProxyBridge',
+const conflictFixes: Record<string, {label: string, message: string, confirm: string}> = {
+    proxybridge: {
+        label: '停止 ProxyBridge',
+        message: 'GAMEBOOST 会退出 ProxyBridge 并停止其后台服务（ProxyBridgeSvc）。确定继续吗？',
+        confirm: '停止',
+    },
+    firewall: {
+        label: '清除防火墙阻止规则',
+        message: '将删除当前 GAMEBOOST 程序路径上阻止分流中继的本地入站规则。确定继续吗？',
+        confirm: '清除规则',
+    },
 }
 
 const stateText = {
@@ -19,7 +28,7 @@ function CheckSummary(props: {check: CheckState}) {
     const {result: r, running, error} = props.check
     if (running) return <span className="summary none"><Spinner/>正在检测出口 IPv4 和延迟…</span>
     if (error) return <span className="summary"><b className="bad">检测失败</b></span>
-    if (!r) return <span className="summary none">IPv4 —　入口 —　目标 —</span>
+    if (!r) return <span className="summary none"><span>IPv4 —</span><span>入口 —</span><span>目标 —</span></span>
     return (
         <span className="summary">
             <span>IPv4 <b className={r.exitIP ? '' : 'bad'}>{r.exitIP || '查询失败'}</b></span>
@@ -50,6 +59,8 @@ export function Home(props: {
     const [fixReport, setFixReport] = useState<string[]>([])
 
     const current = validConfigs.find(c => c.current)
+    const configLocked = st.state !== 'idle' || props.check.running
+    const checkingTitle = props.check.running ? '出口检测中不能切换，请稍候' : undefined
     const routeCount = o.mode === 'ip' ? (o.targets ?? []).length : (o.processes ?? []).length + (o.processFolders ?? []).length
     const canStart = !busy && !props.check.running && o.elevated && !o.lockError && !!current && routeCount > 0 && blocking.length === 0
     // Only a node that serves UDP offers the choice. While accelerating the
@@ -107,10 +118,8 @@ export function Home(props: {
     }
 
     const fixConflict = async (fix: string) => {
-        if (!await props.confirm('停止 ProxyBridge',
-            'GAMEBOOST 会退出 ProxyBridge 并停止其后台服务（ProxyBridgeSvc）。确定继续吗？', '停止', true)) {
-            return
-        }
+        const action = conflictFixes[fix]
+        if (!action || !await props.confirm(action.label, action.message, action.confirm, true)) return
         setFixing(fix)
         setError('')
         setFixReport([])
@@ -127,9 +136,10 @@ export function Home(props: {
     // One button per fix, even when two conflicts share it.
     const fixShown = new Set<string>()
     const fixAction = (fix: string) => {
-        if (!fix || fixShown.has(fix) || busy) return undefined
+        const action = conflictFixes[fix]
+        if (!o.elevated || !action || fixShown.has(fix) || configLocked) return undefined
         fixShown.add(fix)
-        return {label: fixLabels[fix] ?? '自动处理', onClick: () => fixConflict(fix), busy: fixing === fix}
+        return {label: action.label, onClick: () => fixConflict(fix), busy: !!fixing}
     }
 
     const note = running ? [
@@ -154,14 +164,19 @@ export function Home(props: {
             {fixReport.length > 0 && <Banner kind="info" onClose={() => setFixReport([])}>{fixReport.join('；')}</Banner>}
             {error && <Banner kind="error" onClose={() => setError('')}>{error}</Banner>}
             {warnings.map(w => <Banner key={w} kind="warn" onClose={() => setWarnings(ws => ws.filter(x => x !== w))}>{w}</Banner>)}
+            {props.check.result?.dnsError && (
+                <Banner kind="warn" action={{label: '详情', onClick: props.goCheck}}>
+                    节点 DNS 解析异常，加速后域名可能无法解析，详情见出口检测。
+                </Banner>
+            )}
             <section className="lines">
                 <div className="line">
                     <span className="line-label">节点配置</span>
                     {validConfigs.length === 0
-                        ? <span className="muted">还没有可用的节点配置。</span>
+                        ? <span className="muted">还没有可用的节点配置，请先<button className="link" onClick={props.goConfigs}>导入配置</button></span>
                         : (
-                            <select aria-label="当前节点" value={current?.name ?? ''} disabled={st.state !== 'idle'}
-                                    title={st.state !== 'idle' ? '加速中不能切换配置，请先停止加速' : undefined}
+                            <select aria-label="当前节点" value={current?.name ?? ''} disabled={configLocked}
+                                    title={checkingTitle ?? (st.state !== 'idle' ? '加速中不能切换配置，请先停止加速' : undefined)}
                                     onChange={e => select(e.target.value)}>
                                 {!current && <option value="" disabled>请选择节点配置</option>}
                                 {validConfigs.map(c => <option key={c.name} value={c.name}>{c.name.replace(/\.json$/i, '')}</option>)}
@@ -171,9 +186,9 @@ export function Home(props: {
                         {current?.udp && !current.tcp && <span className="badge">UDP</span>}
                         {current?.udp && current.tcp && (
                             <div className="segmented compact" role="group" aria-label="连接方式"
-                                 title={st.state !== 'idle' ? '加速中不能切换连接方式，请先停止加速' : 'UDP 连不上节点时会自动改用 TCP'}>
+                                 title={checkingTitle ?? (st.state !== 'idle' ? '加速中不能切换连接方式，请先停止加速' : 'UDP 连不上节点时会自动改用 TCP')}>
                                 {(['tcp', 'udp'] as Transport[]).map(t => (
-                                    <button key={t} className={t === shownTransport ? 'on' : ''} disabled={st.state !== 'idle'}
+                                    <button key={t} className={t === shownTransport ? 'on' : ''} disabled={configLocked}
                                             onClick={() => t !== o.transport && chooseTransport(t)}>{t.toUpperCase()}</button>
                                 ))}
                             </div>

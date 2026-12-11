@@ -26,6 +26,8 @@ func TestConflicts(t *testing.T) {
 		{"netch is only a warning", ConflictInputs{RunningProcesses: []string{"netch.EXE"}}, []string{"Netch"}, false},
 		{"port held by something else", ConflictInputs{ProxyBridgeServiceState: "NOT_INSTALLED", RelayPortsBusy: []string{"TCP 34010（::）"}},
 			[]string{"端口被占用"}, true},
+		{"local firewall block", ConflictInputs{FirewallBlocks: FirewallBlocks{Local: 1}}, []string{"本地规则"}, true},
+		{"managed firewall block", ConflictInputs{FirewallBlocks: FirewallBlocks{Managed: 1}}, []string{"组策略"}, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -44,6 +46,27 @@ func TestConflicts(t *testing.T) {
 				t.Errorf("blocking = %v, want %v", blocking, c.blocking)
 			}
 		})
+	}
+}
+
+func TestMatchesFirewallBlock(t *testing.T) {
+	const path = `C:\Games\中文\GAMEBOOST.exe`
+	const app = `|App=c:\games\中文\gameboost.EXE|`
+	tests := []struct {
+		rule string
+		want bool
+	}{
+		{"v2.33|Action=Block|Active=TRUE|Dir=In|Protocol=6" + app, true},
+		{"v2.33|Action=Allow|Active=TRUE|Dir=In" + app, false},
+		{"v2.33|Action=Block|Active=FALSE|Dir=In" + app, false},
+		{"v2.33|Action=Block|Active=TRUE|Dir=Out" + app, false},
+		{"v2.33|Action=Block|Active=TRUE|Dir=In|App=Any|", false},
+		{`v2.33|Action=Block|Active=TRUE|Dir=In|App=C:\Other\GAMEBOOST.exe|`, false},
+	}
+	for _, tt := range tests {
+		if got := matchesFirewallBlock(tt.rule, path); got != tt.want {
+			t.Errorf("matchesFirewallBlock(%q) = %v, want %v", tt.rule, got, tt.want)
+		}
 	}
 }
 

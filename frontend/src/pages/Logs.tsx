@@ -22,7 +22,6 @@ export function Logs(props: {lines: LogLine[]}) {
         if (el) setFollow(el.scrollHeight - el.scrollTop - el.clientHeight < 24)
     }
 
-    // Exporting checks the game's DNS lookups, which can take a few seconds.
     const exportDiagnostics = async () => {
         setMessage(null)
         setExporting(true)
@@ -46,7 +45,7 @@ export function Logs(props: {lines: LogLine[]}) {
                 <button onClick={exportDiagnostics} disabled={exporting}>{exporting && <Spinner/>}导出诊断包…</button>
             </>}>
                 <p className="muted small">
-                    日志按天保存 7 天。诊断包包括代理地址和加速进程清单。
+                    日志按天保存 7 天。诊断包包含代理地址、加速进程和文件夹清单，不要公开发布。
                 </p>
                 {message && <Banner kind={message.kind} onClose={() => setMessage(null)}>{message.text}</Banner>}
                 <div className="log-wrap">

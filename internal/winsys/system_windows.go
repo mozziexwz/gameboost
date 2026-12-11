@@ -17,12 +17,14 @@ import (
 type Conflict struct {
 	Message  string
 	Blocking bool   // acceleration must not start while it remains
-	Fix      string // FixProxyBridge when the launcher can resolve it, else ""
+	Fix      string // the repair identifier when the launcher can resolve it
 }
 
 // FixProxyBridge names the fix that ends the ProxyBridge app and stops its
 // service.
 const FixProxyBridge = "proxybridge"
+
+const FixFirewall = "firewall"
 
 // ProxyBridgePrograms are the official ProxyBridge app's processes.
 var ProxyBridgePrograms = []string{"ProxyBridge.exe", "ProxyBridge_CLI.exe"}
@@ -41,6 +43,7 @@ type ConflictInputs struct {
 	ProxyBridgeServiceState string   // state of ProxyBridgeSvc, "" if unknown
 	RelayPortsBusy          []string // from redirector.RelayPortConflicts
 	RunningProcesses        []string // names of running conflicting programs
+	FirewallBlocks          FirewallBlocks
 }
 
 // conflictingPrograms intercept traffic the same way and would double-proxy
@@ -74,6 +77,19 @@ func Conflicts(in ConflictInputs) []Conflict {
 	if len(in.RelayPortsBusy) > 0 && in.ProxyBridgeServiceState != "RUNNING" {
 		out = append(out, Conflict{
 			Message:  "分流所需的本地端口被占用（" + strings.Join(in.RelayPortsBusy, "、") + "），请关闭占用它的程序后重试",
+			Blocking: true,
+		})
+	}
+	if in.FirewallBlocks.Local > 0 {
+		out = append(out, Conflict{
+			Message:  "Windows 防火墙有阻止此程序入站连接的本地规则。清除后才能开始加速。",
+			Blocking: true,
+			Fix:      FixFirewall,
+		})
+	}
+	if in.FirewallBlocks.Managed > 0 {
+		out = append(out, Conflict{
+			Message:  "Windows 防火墙的组策略阻止此程序接收入站连接。请联系管理员调整策略。",
 			Blocking: true,
 		})
 	}
@@ -122,7 +138,7 @@ func DeleteFirewallRule(name string) (deleted bool, err error) {
 		// netsh exits 1 with "No rules match the specified criteria."
 		return false, nil
 	}
-	return false, fmt.Errorf("删除防火墙规则失败：%v（%s）", err, strings.TrimSpace(string(out)))
+	return false, fmt.Errorf("删除防火墙规则失败：%v（%s）", err, strings.TrimSpace(decodeFirewallOutput(out)))
 }
 
 // DeleteFirewallRulesWithPrefix removes every rule whose display name starts

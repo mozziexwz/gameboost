@@ -1,0 +1,165 @@
+--- a/ProxyBridge.c
++++ b/ProxyBridge.c
+@@ -1120,20 +1120,24 @@ DWORD WINAPI cleanup_worker(LPVOID arg)
+
+ // Windows Firewall rule for the relay.
+ //
+-// Redirected connections reach the relay as *inbound* traffic on whichever interface the app used.
+-// Windows only prompts to allow an app on the Private profile by default, so on an adapter that is
+-// classified Public (VPN tunnels such as WireGuard/OpenVPN nearly always are) the firewall dropped
+-// the redirected SYN: the Connections log looked normal, but the app timed out and the proxy never
+-// saw it. Add an inbound allow rule for this executable on all profiles (the relay now verifies the
+-// peer address, so this does not open it up to other hosts). Needs elevation; best effort.
++// Redirected connections reach the relay as inbound traffic. Install the
++// application's allow rule before either listener binds so Windows does not
++// prompt and create a blocking rule during the first start.
+ static DWORD fw_run(const wchar_t *args, DWORD wait_ms)
+ {
++    wchar_t netsh[MAX_PATH];
++    UINT length = GetSystemDirectoryW(netsh, MAX_PATH);
++    if (length == 0 || length >= MAX_PATH ||
++        _snwprintf_s(netsh + length, MAX_PATH - length, _TRUNCATE, L"\\netsh.exe") < 0)
++        return (DWORD)-1;
++
+     wchar_t cmd[1400];
+-    _snwprintf_s(cmd, 1400, _TRUNCATE, L"netsh.exe advfirewall firewall %s", args);
++    if (_snwprintf_s(cmd, 1400, _TRUNCATE, L"\"%ls\" advfirewall firewall %ls", netsh, args) < 0)
++        return (DWORD)-1;
+     STARTUPINFOW si; ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
+     si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+     PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
+-    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
++    if (!CreateProcessW(netsh, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
+         return (DWORD)-1;
+     DWORD code = (DWORD)-1;
+     if (WaitForSingleObject(pi.hProcess, wait_ms) == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
+@@ -1141,23 +1145,43 @@ static DWORD fw_run(const wchar_t *args, DWORD wait_ms)
+     return code;
+ }
+
+-static HANDLE g_fw_thread = NULL;
+-
+-static DWORD WINAPI fw_ensure_thread(LPVOID arg)
++static BOOL fw_skip_stopped_service(void)
+ {
+-    (void)arg;
+-    BOOL elevated = FALSE; HANDLE tok = NULL;
+-    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok))
++    SC_HANDLE manager = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
++    if (manager == NULL)
++        return FALSE;
++
++    SC_HANDLE service = OpenServiceW(manager, L"MpsSvc", SERVICE_QUERY_STATUS);
++    BOOL inactive;
++    if (service == NULL)
++    {
++        inactive = GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST;
++    }
++    else
+     {
+-        TOKEN_ELEVATION te; DWORD n = 0;
+-        if (GetTokenInformation(tok, TokenElevation, &te, sizeof(te), &n)) elevated = te.TokenIsElevated != 0;
+-        CloseHandle(tok);
++        SERVICE_STATUS status;
++        inactive = QueryServiceStatus(service, &status) && status.dwCurrentState == SERVICE_STOPPED;
++        CloseServiceHandle(service);
+     }
+-    if (!elevated) return 0;
++    CloseServiceHandle(manager);
++    if (inactive)
++        log_message("MpsSvc is stopped or missing. Skipping the relay's Windows Firewall rule.");
++    return inactive;
++}
++
++static BOOL fw_ensure_rule(void)
++{
++    if (fw_skip_stopped_service())
++        return TRUE;
+
+     wchar_t exe[MAX_PATH];
+     DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
+-    if (n == 0 || n >= MAX_PATH) return 0;
++    if (n == 0 || n >= MAX_PATH)
++    {
++        DWORD code = n == 0 ? GetLastError() : ERROR_INSUFFICIENT_BUFFER;
++        log_message("Windows Firewall: cannot identify the relay process (exit code %lu)", code);
++        return FALSE;
++    }
+
+     // One rule per executable path; the name carries a hash of the (lower-cased) path.
+     unsigned h = 2166136261u;
+@@ -1166,20 +1190,29 @@ static DWORD WINAPI fw_ensure_thread(LPVOID arg)
+     _snwprintf_s(name, 96, _TRUNCATE, L"MSBOOST relay %08x", h);
+
+     wchar_t args[1300];
+-    _snwprintf_s(args, 1300, _TRUNCATE, L"show rule name=\"%s\"", name);
+-    if (fw_run(args, 8000) == 0) return 0;             // exit code 0 = the rule already exists
+-
++    // Repair the core's own rule if it already exists for this image.
+     _snwprintf_s(args, 1300, _TRUNCATE,
+-        L"add rule name=\"%s\" dir=in action=allow program=\"%s\" enable=yes profile=any "
+-        L"description=\"Lets the MSBOOST launcher's local relay receive redirected game connections on every network profile (VPN adapters are Public).\"",
++        L"set rule name=\"%ls\" dir=in program=\"%ls\" new action=allow enable=yes profile=any",
+         name, exe);
+-    if (fw_run(args, 15000) == 0)
+-        log_message("Windows Firewall: added an inbound allow rule for %ls on all network profiles "
+-                    "(needed for VPN and Public networks)", exe);
+-    else
+-        log_message("Windows Firewall: could not add the inbound rule for the relay. If proxying stops working on a "
+-                    "VPN or Public network, allow %ls through the firewall for all profiles.", exe);
+-    return 0;
++    DWORD code = fw_run(args, 8000);
++    if (code == 1)   // no matching rule
++    {
++        _snwprintf_s(args, 1300, _TRUNCATE,
++            L"add rule name=\"%ls\" dir=in action=allow program=\"%ls\" enable=yes profile=any "
++            L"description=\"Allows redirected connections to reach the GAMEBOOST local relay.\"",
++            name, exe);
++        code = fw_run(args, 15000);
++    }
++    if (code != 0)
++    {
++        if (fw_skip_stopped_service())
++            return TRUE;
++        log_message("Windows Firewall: could not enable the inbound allow rule for the relay (exit code %lu)", code);
++        return FALSE;
++    }
++
++    log_message("Windows Firewall: inbound allow rule ready for the relay");
++    return TRUE;
+ }
+
+ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
+@@ -1190,6 +1223,9 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
+     if (running)
+         return FALSE;
+
++    if (!fw_ensure_rule())
++        return FALSE;
++
+     InitializeSRWLock(&lock);
+     dns_cache_init();
+     udp_direct_reset();
+@@ -1198,8 +1234,6 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
+
+     relay_pool_start();   // optional: connections fall back to blocking relay threads without it
+
+-    g_fw_thread = CreateThread(NULL, 0, fw_ensure_thread, NULL, 0, NULL);
+-
+     proxy_thread = CreateThread(NULL, 1, local_proxy_server, NULL, 0, NULL);
+     if (proxy_thread == NULL)
+     {
+@@ -1425,13 +1459,6 @@ PROXYBRIDGE_API BOOL ProxyBridge_Stop(void)
+     for (int i = 0; i < 700 && g_handler_threads > 0; i++) Sleep(50);    // up to 35 s
+     if (g_handler_threads > 0) log_message("Stop: %ld connection thread(s) still running", (long)g_handler_threads);
+
+-    if (g_fw_thread != NULL)
+-    {
+-        WaitForSingleObject(g_fw_thread, 20000);   // netsh calls are bounded (8 s + 15 s)
+-        CloseHandle(g_fw_thread);
+-        g_fw_thread = NULL;
+-    }
+-
+     // Close every live relay and stop the pool's worker threads (the accept loop has ended,
+     // so no new relays arrive). Must finish before the engine can be unloaded.
+     relay_pool_stop();

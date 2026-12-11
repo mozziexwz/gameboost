@@ -44,6 +44,7 @@ func brandRedirectorLine(line string) string {
 // at corePath and the Windows system helpers. prepareRuntime, if not nil,
 // checks the redirector's files before every start (release builds).
 func NewWindows(layout store.Layout, log *logx.Logger, corePath string, prepareRuntime func() (func(), error)) *Controller {
+	exePath, _ := os.Executable()
 	return New(Deps{
 		Layout: layout,
 		Log:    log,
@@ -78,7 +79,7 @@ func NewWindows(layout store.Layout, log *logx.Logger, corePath string, prepareR
 		},
 		SystemProxies: sysproxy.Current,
 		Environment:   EnvironmentLines,
-		System:        windowsSystem{},
+		System:        windowsSystem{exePath: exePath, log: log},
 	})
 }
 
@@ -176,7 +177,10 @@ func EnvironmentLines() []string {
 func (a coreAdapter) Start() bool { return a.core.Start() }
 func (a coreAdapter) Stop() bool  { return a.core.Stop() }
 
-type windowsSystem struct{}
+type windowsSystem struct {
+	exePath string
+	log     *logx.Logger
+}
 
 func (windowsSystem) Elevated() bool { return winsys.IsElevated() }
 
@@ -184,24 +188,45 @@ func (windowsSystem) DriverUnloading() bool {
 	return redirector.ServiceUnloading(redirector.WinDivertService)
 }
 
-func (windowsSystem) Conflicts() []Conflict {
+func (w windowsSystem) Conflicts() []Conflict {
 	state, _ := redirector.ServiceState(redirector.ProxyBridgeService)
 	running, _ := winsys.RunningMatches(winsys.ConflictingPrograms())
+	blocks, err := winsys.InboundFirewallBlocks(w.exePath)
 	found := winsys.Conflicts(winsys.ConflictInputs{
 		ProxyBridgeServiceState: state,
 		RelayPortsBusy:          redirector.RelayPortConflicts(),
 		RunningProcesses:        running,
+		FirewallBlocks:          blocks,
 	})
 	out := make([]Conflict, len(found))
 	for i, f := range found {
 		out[i] = Conflict{Message: f.Message, Blocking: f.Blocking, Fix: f.Fix}
 	}
+	if err != nil {
+		out = append(out, Conflict{Message: fmt.Sprintf("无法检查 Windows 防火墙入站规则：%v", err)})
+	}
 	return out
 }
 
-// FixConflict ends the official ProxyBridge app and stops its service; they
-// hold the relay ports and the packet driver the launcher needs.
-func (windowsSystem) FixConflict(fix string) ([]string, error) {
+func (w windowsSystem) EnsureRelayFirewallRule() error {
+	return winsys.EnsureFirewallRule(w.exePath, redirector.FirewallRuleNames(w.exePath)[0], func() {
+		if w.log != nil {
+			w.log.Printf(logx.App, "Windows 防火墙服务未运行，跳过配置中继放行规则")
+		}
+	})
+}
+
+func (w windowsSystem) FixConflict(fix string) ([]string, error) {
+	if fix == winsys.FixFirewall {
+		removed, err := winsys.RemoveFirewallBlocks(w.exePath)
+		var report []string
+		if removed > 0 {
+			report = append(report, fmt.Sprintf("已清除 %d 条本地防火墙阻止规则", removed))
+		} else if err == nil {
+			report = append(report, "当前程序没有本地防火墙阻止规则")
+		}
+		return report, err
+	}
 	if fix != winsys.FixProxyBridge {
 		return nil, fmt.Errorf("未知的冲突处理方式：%q", fix)
 	}
@@ -240,7 +265,7 @@ func (windowsSystem) StopDriver() (string, error) {
 	return redirector.StopService(redirector.WinDivertService, 10*time.Second)
 }
 
-func (windowsSystem) Cleanup(exePath string) []string {
+func (w windowsSystem) Cleanup(exePath string) []string {
 	var report []string
 	state, err := redirector.StopService(redirector.WinDivertService, 10*time.Second)
 	switch {
@@ -253,7 +278,19 @@ func (windowsSystem) Cleanup(exePath string) []string {
 	}
 	// The patched naming prefix is shared with node_launcher. Clean up the
 	// rules for this executable path only.
+	if w.exePath != "" {
+		exePath = w.exePath
+	}
 	reportedRule := false
+	if removed, err := winsys.RemoveFirewallBlocks(exePath); err != nil || removed > 0 {
+		if removed > 0 {
+			report = append(report, fmt.Sprintf("已清除 %d 条本地防火墙阻止规则", removed))
+		}
+		if err != nil {
+			report = append(report, err.Error())
+		}
+		reportedRule = true
+	}
 	for _, name := range redirector.FirewallRuleNames(exePath) {
 		deleted, err := winsys.DeleteFirewallRule(name)
 		if err != nil {
