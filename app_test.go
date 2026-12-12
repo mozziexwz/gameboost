@@ -73,3 +73,17 @@ func TestOverviewShowsUDPOnlyAndReturnsEmptyRuleLists(t *testing.T) {
 		t.Fatalf("IPv6 entrance: %+v", ipv6)
 	}
 }
+
+func TestSystemProxyOverview(t *testing.T) {
+	layout := store.NewLayout(t.TempDir())
+	a := &App{layout: layout, ctl: app.New(app.Deps{Layout: layout, System: overviewSystem{}})}
+	if a.Overview().SystemProxy {
+		t.Fatal("enabled by default")
+	}
+	if err := a.SetSystemProxy(true); err != nil {
+		t.Fatal(err)
+	}
+	if o := a.Overview(); !o.SystemProxy || o.Status.LocalProxy != "" {
+		t.Fatal(o)
+	}
+}

@@ -78,6 +78,7 @@ func NewWindows(layout store.Layout, log *logx.Logger, corePath string, prepareR
 			return s, nil
 		},
 		SystemProxies: sysproxy.Current,
+		ProxySettings: sysproxy.NewManager(layout.SystemProxyBackup),
 		Environment:   EnvironmentLines,
 		System:        windowsSystem{exePath: exePath, log: log},
 	})

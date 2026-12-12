@@ -27,9 +27,19 @@ type harness struct {
 }
 
 func newHarness(t *testing.T, backend string) *harness {
+	return proxyHarness(t, backend, false)
+}
+
+func proxyHarness(t *testing.T, backend string, direct bool) *harness {
 	t.Helper()
 	h := &harness{backend: backend}
-	srv, err := NewServer(func(ctx context.Context, host string, port int) (net.Conn, error) {
+	newServer := NewServer
+	if direct {
+		newServer = func(dial DialFunc, logf func(string, ...any)) (*Server, error) {
+			return NewDirectServer(dial, logf, 10808)
+		}
+	}
+	srv, err := newServer(func(ctx context.Context, host string, port int) (net.Conn, error) {
 		h.mu.Lock()
 		h.dialed = append(h.dialed, net.JoinHostPort(host, fmt.Sprint(port)))
 		fail := h.failAll
@@ -66,6 +76,9 @@ func (h *harness) front(t *testing.T, password string) (net.Conn, error) {
 		t.Fatal(err)
 	}
 	c.SetDeadline(time.Now().Add(5 * time.Second))
+	if h.srv.direct {
+		return c, nil
+	}
 	user, pass := h.srv.Credential()
 	if password != "" {
 		pass = password
@@ -134,8 +147,10 @@ func echoes(t *testing.T, c net.Conn) {
 	}
 }
 
-func TestHTTPConnect(t *testing.T) {
-	h := newHarness(t, echoServer(t))
+func TestHTTPConnect(t *testing.T) { checkHTTPConnect(t, false) }
+
+func checkHTTPConnect(t *testing.T, direct bool) {
+	h := proxyHarness(t, echoServer(t), direct)
 	c, err := h.front(t, "")
 	if err != nil {
 		t.Fatal(err)
@@ -152,17 +167,19 @@ func TestHTTPConnect(t *testing.T) {
 	}
 }
 
-func TestHTTPAbsoluteForm(t *testing.T) {
+func TestHTTPAbsoluteForm(t *testing.T) { checkHTTPAbsoluteForm(t, false) }
+
+func checkHTTPAbsoluteForm(t *testing.T, direct bool) {
 	var mu sync.Mutex
 	var proxyHeaders []string
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
-		proxyHeaders = append(proxyHeaders, r.Header.Get("Proxy-Connection")+r.Header.Get("Proxy-Authorization"))
+		proxyHeaders = append(proxyHeaders, r.Header.Get("Proxy-Connection")+r.Header.Get("Proxy-Authorization")+r.Header.Get("X-Hop")+r.Header.Get("Keep-Alive"))
 		mu.Unlock()
 		fmt.Fprintf(w, "hello %s %s", r.Host, r.URL.Path)
 	}))
 	defer backend.Close()
-	h := newHarness(t, strings.TrimPrefix(backend.URL, "http://"))
+	h := proxyHarness(t, strings.TrimPrefix(backend.URL, "http://"), direct)
 	c, err := h.front(t, "")
 	if err != nil {
 		t.Fatal(err)
@@ -170,7 +187,7 @@ func TestHTTPAbsoluteForm(t *testing.T) {
 	defer c.Close()
 	br := bufio.NewReader(c)
 	for _, path := range []string{"/a", "/b"} { // two requests on one connection
-		fmt.Fprintf(c, "GET http://site.test%s HTTP/1.1\r\nHost: site.test\r\nProxy-Connection: keep-alive\r\nProxy-Authorization: Basic eDp5\r\n\r\n", path)
+		fmt.Fprintf(c, "GET http://site.test%s HTTP/1.1\r\nHost: site.test\r\nProxy-Connection: keep-alive\r\nConnection: X-Hop\r\nX-Hop: private\r\nKeep-Alive: 12\r\nProxy-Authorization: Basic eDp5\r\n\r\n", path)
 		resp, err := http.ReadResponse(br, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -193,10 +210,12 @@ func TestHTTPAbsoluteForm(t *testing.T) {
 	}
 }
 
-func TestInnerSOCKS5(t *testing.T) {
+func TestInnerSOCKS5(t *testing.T) { checkInnerSOCKS5(t, false) }
+
+func checkInnerSOCKS5(t *testing.T, direct bool) {
 	for _, withAuth := range []bool{false, true} {
 		t.Run(fmt.Sprint("auth=", withAuth), func(t *testing.T) {
-			h := newHarness(t, echoServer(t))
+			h := proxyHarness(t, echoServer(t), direct)
 			c, err := h.front(t, "")
 			if err != nil {
 				t.Fatal(err)
@@ -246,8 +265,10 @@ func TestInnerSOCKS5RefusesUDP(t *testing.T) {
 	}
 }
 
-func TestInnerSOCKS4a(t *testing.T) {
-	h := newHarness(t, echoServer(t))
+func TestInnerSOCKS4a(t *testing.T) { checkInnerSOCKS4a(t, false) }
+
+func checkInnerSOCKS4a(t *testing.T, direct bool) {
+	h := proxyHarness(t, echoServer(t), direct)
 	c, err := h.front(t, "")
 	if err != nil {
 		t.Fatal(err)
@@ -288,8 +309,10 @@ func TestDialFailureAnswers502(t *testing.T) {
 	}
 }
 
-func TestCloseEndsActiveConnections(t *testing.T) {
-	h := newHarness(t, echoServer(t))
+func TestCloseEndsActiveConnections(t *testing.T) { checkCloseEndsActiveConnections(t, false) }
+
+func checkCloseEndsActiveConnections(t *testing.T, direct bool) {
+	h := proxyHarness(t, echoServer(t), direct)
 	c, err := h.front(t, "")
 	if err != nil {
 		t.Fatal(err)
@@ -309,5 +332,71 @@ func TestCloseEndsActiveConnections(t *testing.T) {
 	c.SetDeadline(time.Now().Add(time.Second))
 	if _, err := c.Read(make([]byte, 1)); err == nil {
 		t.Fatal("the client connection must be closed")
+	}
+}
+
+func TestDirectServer(t *testing.T) {
+	t.Run("CONNECT", func(t *testing.T) { checkHTTPConnect(t, true) })
+	t.Run("HTTP", func(t *testing.T) { checkHTTPAbsoluteForm(t, true) })
+	t.Run("SOCKS5", func(t *testing.T) { checkInnerSOCKS5(t, true) })
+	t.Run("SOCKS4a", func(t *testing.T) { checkInnerSOCKS4a(t, true) })
+	t.Run("close", func(t *testing.T) { checkCloseEndsActiveConnections(t, true) })
+	t.Run("SOCKS4", func(t *testing.T) {
+		h := proxyHarness(t, echoServer(t), true)
+		c, err := h.front(t, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		write(t, c, []byte{4, 1, 0, 80, 192, 0, 2, 1, 0})
+		if read(t, c, 8)[1] != 0x5a || h.lastDialed() != "192.0.2.1:80" {
+			t.Fatal("SOCKS4 failed")
+		}
+		echoes(t, c)
+	})
+	t.Run("loop", func(t *testing.T) {
+		h := proxyHarness(t, echoServer(t), true)
+		if !h.srv.direct || h.srv.Addr().IP.String() != "127.0.0.1" {
+			t.Fatal(h.srv.Addr())
+		}
+		for _, host := range []string{"127.0.0.1", "LOCALHOST.", "::1", "::ffff:127.0.0.1"} {
+			for _, port := range []int{10808, h.srv.Addr().Port} {
+				if _, err := h.srv.dialTarget(host, port); err == nil || h.lastDialed() != "" {
+					t.Fatal(host, port)
+				}
+			}
+		}
+	})
+}
+
+func TestDirectServerConnectionChurn(t *testing.T) {
+	h := proxyHarness(t, echoServer(t), true)
+	for range 128 {
+		c, err := h.front(t, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, c, []byte{4, 1, 0, 80, 192, 0, 2, 1, 0})
+		if read(t, c, 8)[1] != 0x5a {
+			t.Fatal("SOCKS4 failed")
+		}
+		echoes(t, c)
+		c.Close()
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		h.srv.mu.Lock()
+		active := len(h.srv.conns)
+		h.srv.mu.Unlock()
+		if active == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("connections retained", active)
+		}
+		time.Sleep(time.Millisecond * 10)
+	}
+	if h.srv.nLogged.Load() != 0 {
+		t.Fatal("direct proxy retained destination logs")
 	}
 }

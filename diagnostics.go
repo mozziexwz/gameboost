@@ -12,6 +12,10 @@ import (
 	"github.com/mozziexwz/gameboost/internal/store"
 )
 
+func diagnosticProxyLine(enabled bool, local string) string {
+	return fmt.Sprintf("系统代理开关：%t，本地监听：%s", enabled, local)
+}
+
 func diagnosticRuleLines(settings store.Settings, running []string) []string {
 	if settings.Mode == store.ModeIP {
 		return []string{"代理模式：IP 模式", "目标 IP：" + strings.Join(settings.Targets, "、")}

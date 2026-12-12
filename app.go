@@ -57,12 +57,20 @@ func (a *App) startup(ctx context.Context) {
 	a.releaseLock, a.lockErr = winsys.AcquireInstance(coreInstance)
 	if a.lockErr != nil {
 		a.log.Printf(logx.App, "分流核心正在被另一个程序使用，本窗口暂不能开始加速")
+	} else if err := a.ctl.RecoverSystemProxy(); err != nil {
+		a.settingsErr = strings.TrimSpace(a.settingsErr + " " + err.Error())
 	}
 	a.tray = startTray(trayIcons{idle: trayIdleIcon, running: trayRunningIcon},
-		trayActions{show: a.ShowWindow, toggle: a.toggleFromTray, quit: a.quitFromTray})
+		trayActions{proxyEnabled: a.ctl.Settings().SystemProxy, proxy: func() {
+			if err := a.SetSystemProxy(!a.ctl.Settings().SystemProxy); err != nil {
+				a.notify("error", err.Error())
+			} else {
+				runtime.EventsEmit(a.ctx, "proxy-changed")
+			}
+		}, show: a.ShowWindow, toggle: a.toggleFromTray, quit: a.quitFromTray})
 	a.ctl.Watch(func(st app.Status) {
 		runtime.EventsEmit(ctx, "status", toStatusDTO(st))
-		a.tray.setState(st.State)
+		a.tray.setState(st.State, a.ctl.Settings().SystemProxy)
 	})
 
 	bg, cancel := context.WithCancel(ctx)
@@ -205,6 +213,7 @@ func (a *App) Overview() OverviewDTO {
 	list, _ := a.layout.ListConfigs()
 	elevated, conflicts := a.ctl.Preflight()
 	dto := OverviewDTO{
+		SystemProxy:    settings.SystemProxy,
 		Status:         toStatusDTO(a.ctl.Status()),
 		Configs:        toConfigDTOs(list, settings.CurrentConfig),
 		Mode:           string(settings.Mode),
@@ -244,6 +253,13 @@ func (a *App) RunningProcesses() []string { return a.ctl.RunningProcesses() }
 
 // SelectConfig makes a file in configs\ the current node configuration.
 func (a *App) SelectConfig(name string) error { return a.ctl.SelectConfig(name) }
+
+func (a *App) SetSystemProxy(on bool) error {
+	if a.lockErr != nil {
+		return a.lockErr
+	}
+	return a.ctl.SetSystemProxy(on)
+}
 
 func (a *App) SetMode(mode string) error {
 	return a.ctl.SetMode(store.RouteMode(mode))
@@ -397,6 +413,7 @@ func (a *App) ExportDiagnostics() (string, error) {
 	for _, c := range conflicts {
 		summary = append(summary, "冲突："+c.Message)
 	}
+	summary = append(summary, diagnosticProxyLine(a.ctl.Settings().SystemProxy, a.ctl.Status().LocalProxy))
 	summary = append(summary, app.EnvironmentLines()...)
 	summary = append(summary, diagnosticRuleLines(a.ctl.Settings(), a.ctl.RunningProcesses())...)
 	var buf bytes.Buffer
@@ -415,7 +432,12 @@ func (a *App) ExportDiagnostics() (string, error) {
 func (a *App) FixConflict(fix string) ([]string, error) { return a.ctl.FixConflict(fix) }
 
 // Cleanup removes the driver service, firewall rules and runtime files.
-func (a *App) Cleanup() ([]string, error) { return a.ctl.Cleanup(a.exePath) }
+func (a *App) Cleanup() ([]string, error) {
+	if a.lockErr != nil {
+		return nil, a.lockErr
+	}
+	return a.ctl.Cleanup(a.exePath)
+}
 
 // About returns version and license information.
 func (a *App) About() AboutDTO { return aboutInfo() }

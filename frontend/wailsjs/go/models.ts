@@ -209,6 +209,7 @@ export namespace main {
 	    }
 	}
 	export class StatusDTO {
+	    localProxy: string;
 	    state: string;
 	    config: string;
 	    sinceUnix: number;
@@ -226,6 +227,7 @@ export namespace main {
 	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.localProxy = source["localProxy"];
 	        this.state = source["state"];
 	        this.config = source["config"];
 	        this.sinceUnix = source["sinceUnix"];
@@ -239,6 +241,7 @@ export namespace main {
 	    }
 	}
 	export class OverviewDTO {
+	    systemProxy: boolean;
 	    status: StatusDTO;
 	    configs: ConfigDTO[];
 	    mode: string;
@@ -260,6 +263,7 @@ export namespace main {
 	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.systemProxy = source["systemProxy"];
 	        this.status = this.convertValues(source["status"], StatusDTO);
 	        this.configs = this.convertValues(source["configs"], ConfigDTO);
 	        this.mode = source["mode"];

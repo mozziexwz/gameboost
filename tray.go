@@ -9,7 +9,8 @@ import (
 )
 
 type trayActions struct {
-	show, toggle, quit func()
+	show, toggle, quit, proxy func()
+	proxyEnabled              bool
 }
 
 // trayIcons are .ico files; the running one marks active acceleration.
@@ -18,9 +19,9 @@ type trayIcons struct {
 }
 
 type tray struct {
-	ready  chan struct{}
-	icons  trayIcons
-	toggle *systray.MenuItem
+	ready         chan struct{}
+	icons         trayIcons
+	toggle, proxy *systray.MenuItem
 }
 
 // startTray runs the tray icon on its own locked OS thread. On Windows the
@@ -42,6 +43,7 @@ func (t *tray) build(actions trayActions) {
 	systray.SetOnTapped(actions.show) // left click opens the window
 	show := systray.AddMenuItem("显示主窗口", "")
 	t.toggle = systray.AddMenuItem("开始加速", "")
+	t.proxy = systray.AddMenuItemCheckbox("系统代理", "同时为遵循 Windows 系统代理的应用加速", actions.proxyEnabled)
 	systray.AddSeparator()
 	quit := systray.AddMenuItem("退出", "")
 	close(t.ready)
@@ -53,6 +55,8 @@ func (t *tray) build(actions trayActions) {
 				actions.show()
 			case <-t.toggle.ClickedCh:
 				go actions.toggle() // may show a dialog; keep the menu loop free
+			case <-t.proxy.ClickedCh:
+				go actions.proxy()
 			case <-quit.ClickedCh:
 				go actions.quit()
 			}
@@ -61,11 +65,21 @@ func (t *tray) build(actions trayActions) {
 }
 
 // setState updates the menu and tooltip to match the acceleration state.
-func (t *tray) setState(state app.State) {
+func (t *tray) setState(state app.State, enabled bool) {
 	select {
 	case <-t.ready:
 	default:
 		return // tray failed to start or is not ready; never block the caller
+	}
+	if enabled {
+		t.proxy.Check()
+	} else {
+		t.proxy.Uncheck()
+	}
+	if state == app.StateStarting || state == app.StateStopping {
+		t.proxy.Disable()
+	} else {
+		t.proxy.Enable()
 	}
 	switch state {
 	case app.StateRunning:

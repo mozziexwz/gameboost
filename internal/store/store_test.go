@@ -232,3 +232,21 @@ func TestImportLegacyFolder(t *testing.T) {
 		t.Fatalf("older state file: %+v %v", result, err)
 	}
 }
+
+func TestSystemProxySettings(t *testing.T) {
+	l := NewLayout(t.TempDir())
+	if err := os.WriteFile(l.Settings, []byte(`{"version":3,"mode":"process"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := l.LoadSettings()
+	if err != nil || s.SystemProxy || l.SystemProxyBackup != filepath.Join(l.Data, "sysproxy-backup.json") {
+		t.Fatal(s, err)
+	}
+	s.SystemProxy = true
+	if err = l.SaveSettings(s); err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := l.LoadSettings(); err != nil || !saved.SystemProxy {
+		t.Fatal(saved, err)
+	}
+}

@@ -125,11 +125,13 @@ export default function App() {
                 refresh() // conflicts and the config list may change with the state
             }
         })
+        const offProxy = on.proxyChanged(refresh)
         const offNotice = on.notice(n => setNotices(list => [...list, {...n, id: ++noticeId.current}]))
         const onFocus = () => refresh()
         window.addEventListener('focus', onFocus)
         return () => {
             offStatus()
+            offProxy()
             offNotice()
             window.removeEventListener('focus', onFocus)
         }
@@ -178,11 +180,17 @@ export default function App() {
         refresh()
     }
 
+    const alerts = [
+        ...notices.map(n => (
+            <Banner key={n.id} kind={n.kind} onClose={() => setNotices(list => list.filter(x => x.id !== n.id))}>{n.text}</Banner>
+        )),
+        loadError && <Banner key="load" kind="error">无法读取程序状态：{loadError}</Banner>
+    ]
     let content: ReactNode = null
     if (overview) {
         switch (page) {
             case 'home':
-                content = <Home overview={overview} refresh={refresh} confirm={confirm} check={checkState}
+                content = <Home notices={alerts} overview={overview} refresh={refresh} confirm={confirm} check={checkState}
                                 goConfigs={() => go('configs')} goCheck={() => go('check')} goRules={() => go('rules')}/>
                 break
             case 'configs':
@@ -219,10 +227,7 @@ export default function App() {
             </nav>
 
             <main className="content">
-                {notices.map(n => (
-                    <Banner key={n.id} kind={n.kind} onClose={() => setNotices(list => list.filter(x => x.id !== n.id))}>{n.text}</Banner>
-                ))}
-                {loadError && <Banner kind="error">无法读取程序状态：{loadError}</Banner>}
+                {(!overview || page !== 'home') && alerts}
                 {overview ? content : !loadError && <div className="loading"><Spinner/>正在加载…</div>}
             </main>
 

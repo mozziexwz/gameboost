@@ -1,6 +1,6 @@
-import {useState} from 'react'
+import {Children, isValidElement, ReactNode, useLayoutEffect, useRef, useState} from 'react'
 import {api, errorText, Overview, RouteMode, Transport} from '../api'
-import {Banner, Spinner} from '../components'
+import {Banner, Modal, Spinner} from '../components'
 import {canCheck, CheckState, checkLabel, shortResult} from './Check'
 
 const conflictFixes: Record<string, {label: string, message: string, confirm: string}> = {
@@ -38,7 +38,30 @@ function CheckSummary(props: {check: CheckState}) {
     )
 }
 
+// Keep the controls visible even when several conflicts arrive together.
+function HomeAlerts({children}: {children: ReactNode}) {
+    const alerts = Children.toArray(children).filter(isValidElement)
+    const [index, setIndex] = useState(0)
+    const area = useRef<HTMLDivElement>(null)
+    const [details, setDetails] = useState('')
+    const [expanded, setExpanded] = useState(false)
+    const current = alerts.length ? index % alerts.length : 0
+    useLayoutEffect(() => {
+        const text = area.current?.querySelector('.banner-text')
+        setDetails(text && text.scrollHeight > text.clientHeight + 1 ? text.textContent ?? '' : '')
+    }, [children, current])
+    if (!alerts.length) return null
+    return <div className="home-alerts" ref={area}>
+        {alerts[current]}
+        {details && <button className="link small" onClick={() => setExpanded(true)}>展开</button>}
+        {expanded && details && <Modal title="提示详情" onClose={() => setExpanded(false)}>{details}</Modal>}
+        {alerts.length > 1 && <button className="link small" onClick={() => setIndex(current + 1)}
+                                     aria-label="下一条提示">{current + 1}/{alerts.length} ›</button>}
+    </div>
+}
+
 export function Home(props: {
+    notices: ReactNode
     overview: Overview
     refresh: () => Promise<void>
     confirm: (title: string, message: string, confirm: string, danger?: boolean) => Promise<boolean>
@@ -53,6 +76,7 @@ export function Home(props: {
     const running = st.state === 'running'
     const validConfigs = o.configs.filter(c => !c.error)
     const blocking = o.conflicts.filter(c => c.blocking)
+    const [switching, setSwitching] = useState(false)
     const [warnings, setWarnings] = useState<string[]>([])
     const [error, setError] = useState('')
     const [fixing, setFixing] = useState('')
@@ -62,10 +86,23 @@ export function Home(props: {
     const configLocked = st.state !== 'idle' || props.check.running
     const checkingTitle = props.check.running ? '出口检测中不能切换，请稍候' : undefined
     const routeCount = o.mode === 'ip' ? (o.targets ?? []).length : (o.processes ?? []).length + (o.processFolders ?? []).length
-    const canStart = !busy && !props.check.running && o.elevated && !o.lockError && !!current && routeCount > 0 && blocking.length === 0
+    const canStart = !busy && !switching && !props.check.running && o.elevated && !o.lockError && !!current && (routeCount > 0 || o.systemProxy) && blocking.length === 0
     // Only a node that serves UDP offers the choice. While accelerating the
     // control shows what is in use, which is TCP after a UDP fallback.
     const shownTransport = st.state === 'idle' || !st.transport ? o.transport : st.transport
+
+    const toggleProxy = async () => {
+        setSwitching(true)
+        setError('')
+        try {
+            await api.setSystemProxy(!o.systemProxy)
+        } catch (e) {
+            setError(errorText(e))
+        } finally {
+            await props.refresh()
+            setSwitching(false)
+        }
+    }
 
     const toggle = async () => {
         setError('')
@@ -143,32 +180,37 @@ export function Home(props: {
     }
 
     const note = running ? [
+            routeCount === 0 ? '仅系统代理' : '',
             st.transport ? `经 ${st.transport.toUpperCase()} 连接节点` : '',
             st.systemProxy && st.systemProxy.length > 0
-                ? `已接管加速进程的系统代理连接（${st.systemProxy.join('、')}）` : '',
+                ? `已接管第三方代理（${st.systemProxy.join('、')}）` : '',
         ].filter(Boolean).join(' · ')
         : st.state === 'starting' ? '正在加载分流组件…'
         : st.state === 'stopping' ? '正在断开连接并卸载分流驱动…'
         : !current ? '请先选择节点配置'
+        : routeCount === 0 && o.systemProxy ? '仅系统代理，不启用透明分流和 DNS 防泄露'
         : routeCount === 0 ? (o.mode === 'ip' ? '请先添加并保存目标 IP' : '请先添加并保存加速进程或文件夹')
         : '开始加速后再打开对应程序'
 
     return (
         <div className="page home">
-            {o.lockError && <Banner kind="error">{o.lockError}</Banner>}
-            {!o.elevated && <Banner kind="error">程序没有以管理员身份运行，无法开始加速。请右键程序选择“以管理员身份运行”。</Banner>}
-            {o.settingsError && <Banner kind="warn">{o.settingsError}</Banner>}
-            {o.conflicts.map(c => (
-                <Banner key={c.message} kind={c.blocking ? 'error' : 'warn'} action={fixAction(c.fix)}>{c.message}</Banner>
-            ))}
-            {fixReport.length > 0 && <Banner kind="info" onClose={() => setFixReport([])}>{fixReport.join('；')}</Banner>}
-            {error && <Banner kind="error" onClose={() => setError('')}>{error}</Banner>}
-            {warnings.map(w => <Banner key={w} kind="warn" onClose={() => setWarnings(ws => ws.filter(x => x !== w))}>{w}</Banner>)}
-            {props.check.result?.dnsError && (
-                <Banner kind="warn" action={{label: '详情', onClick: props.goCheck}}>
-                    节点 DNS 解析异常，加速后域名可能无法解析，详情见出口检测。
-                </Banner>
-            )}
+            <HomeAlerts>
+                {props.notices}
+                {o.lockError && <Banner kind="error">{o.lockError}</Banner>}
+                {!o.elevated && <Banner kind="error">程序没有以管理员身份运行，无法开始加速。请右键程序选择“以管理员身份运行”。</Banner>}
+                {o.settingsError && <Banner kind="warn">{o.settingsError}</Banner>}
+                {o.conflicts.map(c => (
+                    <Banner key={c.message} kind={c.blocking ? 'error' : 'warn'} action={fixAction(c.fix)}>{c.message}</Banner>
+                ))}
+                {fixReport.length > 0 && <Banner kind="info" onClose={() => setFixReport([])}>{fixReport.join('；')}</Banner>}
+                {error && <Banner kind="error" onClose={() => setError('')}>{error}</Banner>}
+                {warnings.map(w => <Banner key={w} kind="warn" onClose={() => setWarnings(ws => ws.filter(x => x !== w))}>{w}</Banner>)}
+                {props.check.result?.dnsError && (
+                    <Banner kind="warn" action={{label: '详情', onClick: props.goCheck}}>
+                        节点 DNS 解析异常，加速后域名可能无法解析，详情见出口检测。
+                    </Banner>
+                )}
+            </HomeAlerts>
             <section className="lines">
                 <div className="line">
                     <span className="line-label">节点配置</span>
@@ -206,6 +248,11 @@ export function Home(props: {
                                     disabled={st.state !== 'idle'} onClick={() => chooseMode('ip')}>IP 模式</button>
                         </div>
                         <span className="muted small">已配置 {routeCount} 项</span>
+                        <button className="proxy-switch" role="switch" aria-checked={o.systemProxy}
+                                disabled={busy || switching || !!o.lockError || (!running && props.check.running)}
+                                title={running && !routeCount ? '当前仅使用系统代理，请直接停止加速' : '让遵循 Windows 系统代理的应用也通过当前节点连接'}
+                                onClick={toggleProxy}>系统代理</button>
+                        {st.localProxy && <code className="proxy-address">{st.localProxy}</code>}
                     </div>
                     <button className="link" onClick={props.goRules}>管理</button>
                 </div>
@@ -222,9 +269,9 @@ export function Home(props: {
             <section className="home-foot">
                 <div className="state-block">
                     <div className={'state-title ' + st.state}><span className="dot"/>{stateText[st.state]}</div>
-                    {note && <div className="state-note">{note}</div>}
+                    {note && <div className="state-note" title={note}>{note}</div>}
                 </div>
-                <button className={'hero-button ' + (running ? 'stop' : 'start')} disabled={running ? busy : !canStart} onClick={toggle}>
+                <button className={'hero-button ' + (running ? 'stop' : 'start')} disabled={running ? busy || switching : !canStart} onClick={toggle}>
                     {busy && <Spinner/>}
                     {running ? '停止加速' : st.state === 'starting' ? '正在开始…' : st.state === 'stopping' ? '正在停止…' : '开始加速'}
                 </button>

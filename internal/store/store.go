@@ -25,21 +25,23 @@ import (
 
 // Layout locates the portable data folders.
 type Layout struct {
-	Root     string
-	Configs  string
-	Logs     string
-	Data     string
-	Settings string
+	Root              string
+	Configs           string
+	Logs              string
+	Data              string
+	Settings          string
+	SystemProxyBackup string
 }
 
 // NewLayout returns the layout rooted at dir.
 func NewLayout(dir string) Layout {
 	return Layout{
-		Root:     dir,
-		Configs:  filepath.Join(dir, "configs"),
-		Logs:     filepath.Join(dir, "logs"),
-		Data:     filepath.Join(dir, "data"),
-		Settings: filepath.Join(dir, "settings.json"),
+		Root:              dir,
+		Configs:           filepath.Join(dir, "configs"),
+		Logs:              filepath.Join(dir, "logs"),
+		Data:              filepath.Join(dir, "data"),
+		Settings:          filepath.Join(dir, "settings.json"),
+		SystemProxyBackup: filepath.Join(dir, "data", "sysproxy-backup.json"),
 	}
 }
 
@@ -71,6 +73,7 @@ const settingsVersion = 3
 
 // Settings is persisted in settings.json.
 type Settings struct {
+	SystemProxy    bool      `json:"systemProxy,omitempty"`
 	Version        int       `json:"version"`
 	CurrentConfig  string    `json:"currentConfig"`
 	Mode           RouteMode `json:"mode"`

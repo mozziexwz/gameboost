@@ -317,6 +317,9 @@ func cmdRun(e *env, duration time.Duration) error {
 		return err
 	}
 	defer release()
+	if err := e.ctl.RecoverSystemProxy(); err != nil {
+		return err
+	}
 	warnings, err := e.ctl.Start()
 	for _, w := range warnings {
 		fmt.Println("[注意]", w)

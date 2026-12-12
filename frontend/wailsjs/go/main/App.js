@@ -94,6 +94,10 @@ export function SetProcesses(arg1) {
   return window['go']['main']['App']['SetProcesses'](arg1);
 }
 
+export function SetSystemProxy(arg1) {
+  return window['go']['main']['App']['SetSystemProxy'](arg1);
+}
+
 export function SetTargets(arg1) {
   return window['go']['main']['App']['SetTargets'](arg1);
 }

@@ -17,6 +17,7 @@ export interface Status {
     download: number
     uploadRate: number // bytes per second
     downloadRate: number
+    localProxy: string
     systemProxy: string[] | null // system proxy endpoints being taken over
     transport: Transport | '' // in use while accelerating
     lastError: string
@@ -39,6 +40,7 @@ export interface Conflict {
 }
 
 export interface Overview {
+    systemProxy: boolean
     status: Status
     configs: ConfigItem[]
     mode: RouteMode
@@ -132,6 +134,7 @@ export const api = {
         plain<{name: string, exists: boolean}>(await Go.ImportLink(name, link, overwrite)),
     deleteConfig: (name: string) => Go.DeleteConfig(name),
     openFolder: (kind: 'configs' | 'logs' | 'data') => Go.OpenFolder(kind),
+    setSystemProxy: (on: boolean) => Go.SetSystemProxy(on),
     setTransport: (transport: Transport) => Go.SetTransport(transport),
     runCheck: async () => plain<Check>(await Go.RunCheck()),
     recentLogs: async () => plain<LogLine[]>(await Go.RecentLogs()) ?? [],
@@ -147,6 +150,7 @@ export const api = {
 export const on = {
     status: (fn: (s: Status) => void) => EventsOn('status', fn),
     logs: (fn: (lines: LogLine[]) => void) => EventsOn('logs', fn),
+    proxyChanged: (fn: () => void) => EventsOn('proxy-changed', fn),
     notice: (fn: (n: Notice) => void) => EventsOn('notice', fn),
 }
 

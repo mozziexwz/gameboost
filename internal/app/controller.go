@@ -142,6 +142,7 @@ type Deps struct {
 	PrepareRuntime func() (release func(), err error)
 	// SystemProxies, when set, returns the Windows system proxy endpoints;
 	// the game's connections to them are then taken over (sysproxy.go).
+	ProxySettings ProxySettings
 	SystemProxies func() []sysproxy.Endpoint
 	// Environment, when set, describes the network for the log at every
 	// start: adapters, addresses, DNS servers and the system proxy.
@@ -171,6 +172,7 @@ type Status struct {
 	Download     int64
 	UploadRate   int64 // bytes per second
 	DownloadRate int64
+	LocalProxy   string
 	SystemProxy  []string // system proxy endpoints being taken over
 	Transport    string   // active transport to the node
 	LastError    string
@@ -202,6 +204,8 @@ type session struct {
 	since   time.Time
 	secrets []string
 
+	local    *sysproxy.Server
+	pure     bool
 	takeover *proxyTakeover // nil when SystemProxies is not set
 	dns      io.Closer
 
@@ -271,6 +275,9 @@ func (c *Controller) statusLocked() Status {
 		st.Accepted, st.Active = stats.Accepted, stats.Active
 		st.Upload, st.Download = stats.Upload, stats.Download
 		st.UploadRate, st.DownloadRate = stats.UploadRate, stats.DownloadRate
+		if c.session.local != nil {
+			st.LocalProxy = c.session.local.Addr().String()
+		}
 		if t := c.session.takeover; t != nil {
 			st.SystemProxy = t.endpointNames()
 		}
@@ -673,32 +680,37 @@ func (c *Controller) startSession(s store.Settings) (sess *session, warnings []s
 	if !sys.Elevated() {
 		return nil, nil, errors.New("需要以管理员身份运行 GAMEBOOST")
 	}
-	for _, conflict := range sys.Conflicts() {
-		if conflict.Blocking {
-			return nil, nil, errors.New(conflict.Message)
+	pure := proxyOnly(s)
+	if !pure {
+		for _, conflict := range sys.Conflicts() {
+			if conflict.Blocking {
+				return nil, nil, errors.New(conflict.Message)
+			}
+			warnings = append(warnings, conflict.Message)
 		}
-		warnings = append(warnings, conflict.Message)
 	}
 	if s.CurrentConfig == "" {
 		return nil, nil, ErrNoConfig
 	}
 	programs, hosts := s.RouteRule()
-	if programs == "" {
-		return nil, nil, ErrNoProcesses
-	}
-	if hosts == "" {
-		return nil, nil, ErrNoTargets
-	}
-	if err := c.waitForDriver(); err != nil {
-		return nil, nil, err
-	}
-	if prepare := c.deps.PrepareRuntime; prepare != nil {
-		release, err := prepare()
-		if err != nil {
-			return nil, nil, fmt.Errorf("分流组件检查失败：%w", err)
+	if !pure {
+		if programs == "" {
+			return nil, nil, ErrNoProcesses
 		}
-		// Held until the DLL is loaded and the driver has started.
-		defer release()
+		if hosts == "" {
+			return nil, nil, ErrNoTargets
+		}
+		if err := c.waitForDriver(); err != nil {
+			return nil, nil, err
+		}
+		if prepare := c.deps.PrepareRuntime; prepare != nil {
+			release, err := prepare()
+			if err != nil {
+				return nil, nil, fmt.Errorf("分流组件检查失败：%w", err)
+			}
+			// Held until the DLL is loaded and the driver has started.
+			defer release()
+		}
 	}
 	cfg, err := c.deps.Layout.LoadConfig(s.CurrentConfig)
 	if err != nil {
@@ -733,6 +745,21 @@ func (c *Controller) startSession(s store.Settings) (sess *session, warnings []s
 		secrets = append(secrets, secret)
 	}
 
+	var local *sysproxy.Server
+	if s.SystemProxy {
+		local, err = c.listenProxy(link)
+		if err != nil {
+			return nil, nil, err
+		}
+		undo = append(undo, func() { local.Close() })
+	}
+	if pure {
+		if err = c.applyProxy(local); err != nil {
+			return nil, nil, err
+		}
+		c.log.Printf(logx.App, "仅系统代理已启动，未启用透明分流与 DNS 防泄露")
+		return &session{config: s.CurrentConfig, connection: link, since: time.Now(), secrets: secrets, local: local, pure: true}, warnings, nil
+	}
 	diag := newConnDiag(c.log)
 	diag.setPrograms(programs)
 	diag.ipMode = s.Mode == store.ModeIP
@@ -758,7 +785,7 @@ func (c *Controller) startSession(s store.Settings) (sess *session, warnings []s
 	// The system-proxy rule must come first: rules match in order.
 	var takeover *proxyTakeover
 	if s.Mode == store.ModeProcess && c.deps.SystemProxies != nil {
-		if takeover, err = c.startTakeover(red, link.proxy, programs, &undo, &secrets); err != nil {
+		if takeover, err = c.startTakeover(red, link.proxy, local, programs, &undo, &secrets); err != nil {
 			return nil, nil, err
 		}
 		rules = append(rules, takeover.ruleID)
@@ -799,6 +826,7 @@ func (c *Controller) startSession(s store.Settings) (sess *session, warnings []s
 		}
 		return nil, nil, errors.New("分流启动失败，详细原因见日志")
 	}
+	undo = append(undo, func() { red.Stop() })
 	if cache, ok := dns.(interface{ FlushCache() }); ok {
 		cache.FlushCache()
 	}
@@ -808,6 +836,17 @@ func (c *Controller) startSession(s store.Settings) (sess *session, warnings []s
 			warnings = append(warnings, "这些进程在加速开始前已在运行："+strings.Join(running, "、")+"。请重启对应程序，让它重新建立连接")
 		}
 	}
+	if local != nil {
+		if err = c.applyProxy(local); err != nil {
+			return nil, nil, err
+		}
+		undo = append(undo, func() { c.restoreProxy() })
+		if takeover != nil && len(takeover.endpoints) > 0 {
+			c.mu.Lock()
+			c.updateTakeoverLocked(takeover, programs, nil)
+			c.mu.Unlock()
+		}
+	}
 	c.log.Printf(logx.App, "加速已开始（配置 %s）", s.CurrentConfig)
 	for _, w := range warnings {
 		c.log.Printf(logx.App, "提醒：%s", w)
@@ -815,7 +854,7 @@ func (c *Controller) startSession(s store.Settings) (sess *session, warnings []s
 	return &session{
 		config: s.CurrentConfig, connection: link, proxyID: proxyID,
 		rules: rules, since: time.Now(), secrets: secrets, takeover: takeover, dns: dns,
-		diag: diag, stopTrace: stopTrace, observed: observed,
+		diag: diag, stopTrace: stopTrace, observed: observed, local: local,
 	}, warnings, nil
 }
 
@@ -904,25 +943,32 @@ func (c *Controller) stop() error {
 	sess, red := c.session, c.red
 	c.mu.Unlock()
 	c.emit()
+	var restoreErr error
+	if sess.local != nil {
+		_, restoreErr = c.restoreProxy()
+		sess.local.Close()
+	}
 	if sess.takeover != nil {
 		sess.takeover.stopWatching() // outside c.mu: the watcher takes it
 	}
 
 	started := time.Now()
-	if !red.Stop() {
-		c.log.Printf(logx.App, "分流已处于停止状态")
+	if !sess.pure {
+		if !red.Stop() {
+			c.log.Printf(logx.App, "分流已处于停止状态")
+		}
+		if sess.stopTrace != nil {
+			sess.stopTrace() // only now: the redirector no longer calls back
+		}
+		for i := len(sess.rules) - 1; i >= 0; i-- {
+			red.DeleteRule(sess.rules[i])
+		}
+		red.DeleteProxy(sess.proxyID)
+		if sess.takeover != nil {
+			c.stopTakeover(red, sess.takeover)
+		}
+		c.closeDNSAndDriver(sess.dns)
 	}
-	if sess.stopTrace != nil {
-		sess.stopTrace() // only now: the redirector no longer calls back
-	}
-	for i := len(sess.rules) - 1; i >= 0; i-- {
-		red.DeleteRule(sess.rules[i])
-	}
-	red.DeleteProxy(sess.proxyID)
-	if sess.takeover != nil {
-		c.stopTakeover(red, sess.takeover)
-	}
-	c.closeDNSAndDriver(sess.dns)
 	stats := sess.eng.Stats()
 	sess.eng.Close()
 	if sess.observed {
@@ -942,7 +988,7 @@ func (c *Controller) stop() error {
 	c.session = nil
 	c.mu.Unlock()
 	c.emit()
-	return nil
+	return restoreErr
 }
 
 // The DNS session already holds WinDivert handles when the relay starts.
@@ -976,7 +1022,7 @@ func (c *Controller) Shutdown() {
 // Conflicts only matter before a start, and while a session is active our own
 // relay holds the port the check looks for, so none are reported then.
 func (c *Controller) Preflight() (elevated bool, conflicts []Conflict) {
-	if c.Status().State != StateIdle {
+	if c.Status().State != StateIdle || proxyOnly(c.Settings()) {
 		return c.deps.System.Elevated(), nil
 	}
 	return c.deps.System.Elevated(), c.deps.System.Conflicts()
@@ -1003,7 +1049,13 @@ func (c *Controller) Cleanup(exePath string) ([]string, error) {
 		return nil, err
 	}
 	defer c.endIdleOperation()
+	msg, err := c.restoreProxy()
 	report := c.deps.System.Cleanup(exePath)
+	if err != nil {
+		report = append(report, err.Error())
+	} else if msg != "" {
+		report = append(report, msg)
+	}
 	for _, line := range report {
 		c.log.Printf(logx.App, "清理：%s", line)
 	}

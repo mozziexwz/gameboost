@@ -14,6 +14,7 @@ import (
 // Values sent to the frontend. Times are Unix milliseconds; 0 means unset.
 
 type StatusDTO struct {
+	LocalProxy   string   `json:"localProxy"`
 	State        string   `json:"state"` // idle | starting | running | stopping
 	Config       string   `json:"config"`
 	SinceUnix    int64    `json:"sinceUnix"`
@@ -48,6 +49,7 @@ type ConflictDTO struct {
 }
 
 type OverviewDTO struct {
+	SystemProxy    bool          `json:"systemProxy"`
 	Status         StatusDTO     `json:"status"`
 	Configs        []ConfigDTO   `json:"configs"`
 	Mode           string        `json:"mode"`
@@ -119,7 +121,7 @@ func toStatusDTO(st app.Status) StatusDTO {
 	dto := StatusDTO{
 		State: string(st.State), Config: st.Config,
 		Upload: st.Upload, Download: st.Download, UploadRate: st.UploadRate, DownloadRate: st.DownloadRate,
-		SystemProxy: st.SystemProxy, Transport: st.Transport,
+		LocalProxy: st.LocalProxy, SystemProxy: st.SystemProxy, Transport: st.Transport,
 		LastError: st.LastError,
 	}
 	if !st.Since.IsZero() {

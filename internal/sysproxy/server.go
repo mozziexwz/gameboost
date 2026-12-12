@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -34,6 +35,11 @@ const (
 // real destination with dial.
 type Server struct {
 	ln             net.Listener
+	direct         bool
+	upstreamPort   int
+	ctx            context.Context
+	cancel         context.CancelFunc
+	lastError      atomic.Int64
 	user, password string
 	dial           DialFunc
 	logf           func(format string, args ...any)
@@ -51,13 +57,26 @@ type Server struct {
 // NewServer listens on a random loopback port with fresh credentials. logf
 // may be nil.
 func NewServer(dial DialFunc, logf func(format string, args ...any)) (*Server, error) {
-	user, err := randomHex(16)
-	if err != nil {
-		return nil, err
-	}
-	password, err := randomHex(24)
-	if err != nil {
-		return nil, err
+	return newServer(dial, logf, false, 0)
+}
+
+// NewDirectServer serves local applications without the redirector handshake.
+func NewDirectServer(dial DialFunc, logf func(string, ...any), upstreamPort int) (*Server, error) {
+	return newServer(dial, logf, true, upstreamPort)
+}
+
+func newServer(dial DialFunc, logf func(string, ...any), direct bool, upstreamPort int) (*Server, error) {
+	var user, password string
+	var err error
+	if !direct {
+		user, err = randomHex(16)
+		if err != nil {
+			return nil, err
+		}
+		password, err = randomHex(24)
+		if err != nil {
+			return nil, err
+		}
 	}
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -67,6 +86,8 @@ func NewServer(dial DialFunc, logf func(format string, args ...any)) (*Server, e
 		logf = func(string, ...any) {}
 	}
 	s := &Server{ln: ln, user: user, password: password, dial: dial, logf: logf, conns: map[net.Conn]bool{}}
+	s.direct, s.upstreamPort = direct, upstreamPort
+	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.wg.Add(1)
 	go s.accept()
 	return s, nil
@@ -82,6 +103,7 @@ func (s *Server) Credential() (user, password string) { return s.user, s.passwor
 func (s *Server) Close() error {
 	s.mu.Lock()
 	s.closed = true
+	s.cancel()
 	for c := range s.conns {
 		c.Close()
 	}
@@ -129,8 +151,10 @@ func (s *Server) track(c net.Conn, add bool) bool {
 
 func (s *Server) serve(c net.Conn) {
 	c.SetDeadline(time.Now().Add(handshakeTimeout))
-	if err := s.frontHandshake(c); err != nil {
-		return
+	if !s.direct {
+		if err := s.frontHandshake(c); err != nil {
+			return
+		}
 	}
 	br := bufio.NewReader(c)
 	first, err := br.Peek(1)
@@ -324,34 +348,64 @@ func (s *Server) serveHTTP(c net.Conn, br *bufio.Reader) {
 			return
 		}
 		req.RequestURI = ""
-		req.Header.Del("Proxy-Connection")
-		req.Header.Del("Proxy-Authorization")
+		stripHopHeaders(req.Header)
+		req = req.WithContext(s.ctx)
 		resp, err := tr.RoundTrip(req)
 		if err != nil {
 			writeHTTPStatus(c, http.StatusBadGateway)
 			return
 		}
+		stripHopHeaders(resp.Header)
 		err = resp.Write(c)
 		resp.Body.Close()
 		if err != nil || req.Close || resp.Close {
 			return
 		}
+		// Bound idle HTTP keep-alives without timing out streaming bodies.
+		c.SetReadDeadline(time.Now().Add(90 * time.Second))
 		if req, err = http.ReadRequest(br); err != nil {
 			return
 		}
+		c.SetReadDeadline(time.Time{})
+	}
+}
+
+func stripHopHeaders(h http.Header) {
+	for _, v := range h.Values("Connection") {
+		for _, name := range strings.Split(v, ",") {
+			h.Del(strings.TrimSpace(name))
+		}
+	}
+	for _, name := range []string{"Connection", "Proxy-Connection", "Proxy-Authorization", "Proxy-Authenticate", "Keep-Alive", "TE", "Trailer", "Transfer-Encoding", "Upgrade"} {
+		h.Del(name)
 	}
 }
 
 func (s *Server) dialTarget(host string, port int) (net.Conn, error) {
-	target := net.JoinHostPort(host, strconv.Itoa(port))
-	if _, done := s.logged.LoadOrStore(target, true); !done && s.nLogged.Add(1) <= maxLoggedHosts {
-		s.logf("游戏经系统代理的请求已改由 GAMEBOOST 发出：%s", target)
+	if s.direct && (port == s.Addr().Port || port == s.upstreamPort) {
+		ip := net.ParseIP(host)
+		if ip.IsLoopback() || ip.IsUnspecified() || strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
+			return nil, errors.New("禁止代理回环")
+		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
+	target := net.JoinHostPort(host, strconv.Itoa(port))
+	if !s.direct && s.nLogged.Load() < maxLoggedHosts {
+		if _, done := s.logged.LoadOrStore(target, true); !done && s.nLogged.Add(1) <= maxLoggedHosts {
+			s.logf("游戏经系统代理的请求已改由 GAMEBOOST 发出：%s", target)
+		}
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, dialTimeout)
 	defer cancel()
 	up, err := s.dial(ctx, host, port)
 	if err != nil {
-		s.logf("经系统代理的请求连接失败：%s：%v", target, err)
+		if !s.direct {
+			s.logf("经系统代理的请求连接失败：%s：%v", target, err)
+		} else if s.ctx.Err() == nil {
+			now, last := time.Now().Unix(), s.lastError.Load()
+			if now-last >= 30 && s.lastError.CompareAndSwap(last, now) {
+				s.logf("系统代理连接失败：%v", err)
+			}
+		}
 		return nil, err
 	}
 	return up, nil
@@ -456,14 +510,18 @@ func writeSOCKS5Reply(w io.Writer, code byte) error {
 }
 
 func readCString(br *bufio.Reader) (string, error) {
-	s, err := br.ReadString(0)
-	if err != nil {
-		return "", err
+	var buf [256]byte
+	for i := range buf {
+		ch, err := br.ReadByte()
+		if err != nil {
+			return "", err
+		}
+		if ch == 0 {
+			return string(buf[:i]), nil
+		}
+		buf[i] = ch
 	}
-	if len(s) > 256 {
-		return "", errors.New("string too long")
-	}
-	return s[:len(s)-1], nil
+	return "", errors.New("string too long")
 }
 
 func writeHTTPStatus(w io.Writer, code int) {

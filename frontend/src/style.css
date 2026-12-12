@@ -448,7 +448,69 @@ select {
 
 .page.home {
     flex: 1;
+    gap: 6px;
 }
+
+.home-alerts {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.home-alerts .banner {
+    min-width: 0;
+    flex: 1;
+    padding-block: 4px;
+    line-height: 1.4;
+}
+
+.home-alerts .banner-text {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+}
+
+.home-alerts > button {
+    flex-shrink: 0;
+}
+
+.home:has(.home-alerts) .line {
+    min-height: 33px;
+}
+
+.proxy-switch {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: none;
+    box-shadow: none;
+    background: transparent;
+    font-size: 12px;
+    padding: 3px 5px;
+    margin-left: 8px;
+}
+
+.proxy-switch::after {
+    content: "";
+    width: 28px;
+    height: 16px;
+    border-radius: 10px;
+    background: radial-gradient(circle at 8px, white 5.5px, transparent 6px) #a39e99;
+}
+
+.proxy-switch[aria-checked="true"]::after {
+    background: radial-gradient(circle at 20px, white 5.5px, transparent 6px) var(--orange);
+}
+
+.proxy-address {
+    font-size: 12px;
+    color: var(--green);
+    user-select: text;
+}
+
+.state-block { min-width: 0; }
+.home-foot .hero-button { flex-shrink: 0; }
 
 .lines {
     background: var(--panel);
@@ -556,6 +618,9 @@ select {
 }
 
 .state-note {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
     color: var(--faint);
     font-size: 11px;
 }
