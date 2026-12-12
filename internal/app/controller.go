@@ -62,6 +62,7 @@ type Redirector interface {
 	// Stop: the redirector reads the callback without a lock.
 	TraceConnections(fn func(ConnEvent)) (stop func())
 	Start() bool
+	RelayStartError() error
 	Stop() bool
 }
 
@@ -177,7 +178,7 @@ type Status struct {
 
 // Errors the UI may want to distinguish.
 var (
-	ErrBusy        = errors.New("正在启动、停止或检测，请稍后再试")
+	ErrBusy        = errors.New("正在启动、停止、检测或维护，请稍后再试")
 	ErrRunning     = errors.New("加速进行中，请先停止加速")
 	ErrNotRunning  = errors.New("当前没有在加速")
 	ErrNoConfig    = errors.New("请先选择节点配置")
@@ -214,7 +215,11 @@ type Controller struct {
 	deps Deps
 	log  *logx.Logger
 
+	// Lifecycle and maintenance hold operation across system and DLL calls.
+	// Check uses only idleBusy so a slow network probe never delays shutdown.
+	operation sync.Mutex
 	mu        sync.Mutex
+	quitting  bool
 	state     State
 	idleBusy  bool
 	settings  store.Settings
@@ -306,6 +311,14 @@ func (c *Controller) configEditErrorLocked() error {
 	if c.idleBusy {
 		return ErrBusy
 	}
+	return c.ruleEditErrorLocked()
+}
+
+// Editing route lists does not change the node used by an idle probe.
+func (c *Controller) ruleEditErrorLocked() error {
+	if c.quitting {
+		return ErrBusy
+	}
 	if c.state != StateIdle {
 		return ErrRunning
 	}
@@ -381,8 +394,8 @@ func (c *Controller) DeleteConfig(name string) error {
 func (c *Controller) SetMode(mode store.RouteMode) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.state != StateIdle {
-		return ErrRunning
+	if err := c.ruleEditErrorLocked(); err != nil {
+		return err
 	}
 	next := copySettings(c.settings)
 	next.Mode = mode
@@ -401,8 +414,8 @@ func (c *Controller) SetTargets(values []string) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.state != StateIdle {
-		return ErrRunning
+	if err := c.ruleEditErrorLocked(); err != nil {
+		return err
 	}
 	next := copySettings(c.settings)
 	next.Targets = targets
@@ -418,8 +431,8 @@ func (c *Controller) SetProcesses(names []string) error {
 	processes := normalizeProcesses(names)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.state != StateIdle {
-		return ErrRunning
+	if err := c.ruleEditErrorLocked(); err != nil {
+		return err
 	}
 	next := copySettings(c.settings)
 	next.Processes = processes
@@ -452,8 +465,8 @@ func (c *Controller) SetProcessFolders(values []string) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.state != StateIdle {
-		return ErrRunning
+	if err := c.ruleEditErrorLocked(); err != nil {
+		return err
 	}
 	next := copySettings(c.settings)
 	next.ProcessFolders = folders
@@ -473,8 +486,8 @@ func (c *Controller) SetProcessRules(names, paths []string) error {
 	processes := normalizeProcesses(names)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.state != StateIdle {
-		return ErrRunning
+	if err := c.ruleEditErrorLocked(); err != nil {
+		return err
 	}
 	next := copySettings(c.settings)
 	next.Processes, next.ProcessFolders = processes, folders
@@ -599,8 +612,12 @@ func (c *Controller) openConnection(cfg *engine.Config, chosenTransport string, 
 // Start begins acceleration. Warnings are non-fatal findings for the user.
 // On failure every step already taken is undone in reverse order.
 func (c *Controller) Start() (warnings []string, err error) {
+	if !c.operation.TryLock() {
+		return nil, ErrBusy
+	}
+	defer c.operation.Unlock()
 	c.mu.Lock()
-	if c.idleBusy {
+	if c.quitting || c.idleBusy {
 		c.mu.Unlock()
 		return nil, ErrBusy
 	}
@@ -769,11 +786,14 @@ func (c *Controller) startSession(s store.Settings) (sess *session, warnings []s
 		if err != nil {
 			return nil, nil, fmt.Errorf("无法启用 DNS 防泄露：%w", err)
 		}
-		undo = append(undo, func() { dns.Close() })
+		undo = append(undo, func() { c.closeDNSAndDriver(dns) })
 	}
 	stopTrace := red.TraceConnections(diag.decision)
 	undo = append(undo, stopTrace)
 	if !red.Start() {
+		if err := red.RelayStartError(); err != nil {
+			return nil, nil, err
+		}
 		if sys.DriverUnloading() {
 			return nil, nil, errDriverUnloading
 		}
@@ -862,6 +882,15 @@ func (c *Controller) redirector() (Redirector, error) {
 // Stop ends acceleration: interception first, then rules, the driver and the
 // core. Existing game connections through the node are closed.
 func (c *Controller) Stop() error {
+	if !c.operation.TryLock() {
+		return ErrBusy
+	}
+	defer c.operation.Unlock()
+	return c.stop()
+}
+
+// stop runs with operation held, including during shutdown.
+func (c *Controller) stop() error {
 	c.mu.Lock()
 	switch c.state {
 	case StateIdle:
@@ -893,16 +922,7 @@ func (c *Controller) Stop() error {
 	if sess.takeover != nil {
 		c.stopTakeover(red, sess.takeover)
 	}
-	if sess.dns != nil {
-		if err := sess.dns.Close(); err != nil {
-			c.log.Printf(logx.App, "关闭 DNS 防泄露：%v", err)
-		}
-	}
-	if state, err := c.deps.System.StopDriver(); err != nil {
-		c.log.Printf(logx.App, "驱动未能卸载（%s）：%v。如果其他软件正在使用它，这是正常的", state, err)
-	} else {
-		c.log.Printf(logx.App, "驱动状态：%s", state)
-	}
+	c.closeDNSAndDriver(sess.dns)
 	stats := sess.eng.Stats()
 	sess.eng.Close()
 	if sess.observed {
@@ -925,11 +945,31 @@ func (c *Controller) Stop() error {
 	return nil
 }
 
-// Shutdown stops acceleration if needed; call it before the program exits.
-func (c *Controller) Shutdown() {
-	if c.Status().State == StateRunning {
-		c.Stop()
+// The DNS session already holds WinDivert handles when the relay starts.
+// Release them on rollback before asking the driver to unload, as on Stop.
+func (c *Controller) closeDNSAndDriver(dns io.Closer) {
+	if dns != nil {
+		if err := dns.Close(); err != nil {
+			c.log.Printf(logx.App, "关闭 DNS 防泄露：%v", err)
+		}
 	}
+	if state, err := c.deps.System.StopDriver(); err != nil {
+		c.log.Printf(logx.App, "驱动未能卸载（%s）：%v。如果其他软件正在使用它，这是正常的", state, err)
+	} else {
+		c.log.Printf(logx.App, "驱动状态：%s", state)
+	}
+}
+
+// Shutdown rejects new work, waits for transitions and maintenance, and
+// stops any remaining session. It is safe to call more than once.
+func (c *Controller) Shutdown() {
+	c.mu.Lock()
+	c.quitting = true
+	c.mu.Unlock()
+	// Never wait while holding mu: the outstanding operation needs it to finish.
+	c.operation.Lock()
+	defer c.operation.Unlock()
+	_ = c.stop()
 }
 
 // Preflight reports elevation and current conflicts without starting anything.
@@ -955,6 +995,10 @@ func (c *Controller) RunningProcesses() []string {
 // Cleanup removes what the launcher may leave on the system. It refuses to
 // run while accelerating.
 func (c *Controller) Cleanup(exePath string) ([]string, error) {
+	if !c.operation.TryLock() {
+		return nil, ErrBusy
+	}
+	defer c.operation.Unlock()
 	if err := c.beginIdleMaintenance(); err != nil {
 		return nil, err
 	}
@@ -969,13 +1013,17 @@ func (c *Controller) Cleanup(exePath string) ([]string, error) {
 // FixConflict resolves a conflict that the launcher can resolve itself, such
 // as stopping the official ProxyBridge. Only while idle.
 func (c *Controller) FixConflict(fix string) ([]string, error) {
-	if !c.deps.System.Elevated() {
-		return nil, errors.New("请以管理员身份运行 GAMEBOOST 后再处理冲突")
+	if !c.operation.TryLock() {
+		return nil, ErrBusy
 	}
+	defer c.operation.Unlock()
 	if err := c.beginIdleMaintenance(); err != nil {
 		return nil, err
 	}
 	defer c.endIdleOperation()
+	if !c.deps.System.Elevated() {
+		return nil, errors.New("请以管理员身份运行 GAMEBOOST 后再处理冲突")
+	}
 	report, err := c.deps.System.FixConflict(fix)
 	for _, line := range report {
 		c.log.Printf(logx.App, "处理冲突：%s", line)
@@ -1020,12 +1068,12 @@ type CheckResult struct {
 // engine, so the check does not require the redirector.
 func (c *Controller) Check(ctx context.Context) (CheckResult, error) {
 	c.mu.Lock()
+	if c.quitting || c.idleBusy {
+		c.mu.Unlock()
+		return CheckResult{}, ErrBusy
+	}
 	state, sess, s := c.state, c.session, copySettings(c.settings)
 	if state == StateIdle {
-		if c.idleBusy {
-			c.mu.Unlock()
-			return CheckResult{}, ErrBusy
-		}
 		c.idleBusy = true
 		defer c.endIdleOperation()
 	}

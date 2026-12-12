@@ -19,6 +19,7 @@
 | P6 | `0004-ipv4-directed-broadcast.patch` | 按本机网卡前缀识别 IPv4 定向广播。启动时和每 30 秒刷新内存广播表，数据包线程读取快照；公网地址仅因末字节为 255 不会被判为广播 | 已纳入构建 |
 | P7 | `0005-dynamic-process-list.patch` | 动态保存程序和文件夹规则，单条清单最多 65535 个 UTF-8 字节。编辑时先分配完整新规则，再在锁内替换各字段 | 已纳入构建 |
 | P8 | `0006-loopback-dns-snoop.patch` | 记录 IPv4 和 IPv6 回环 UDP 53 应答中的域名映射，供进程模式的 SOCKS5 域名转发使用。分流开始监听后再刷新系统 DNS 缓存 | 已纳入构建 |
-| P9 | `0007-firewall-before-listen.patch` | 同步检查并写入入站放行规则，成功后才启动 TCP 和 UDP 中继监听 | 已纳入构建 |
+| P9 | `0007-firewall-before-listen.patch` | 在中继监听前校验当前程序的同名入站放行规则，重建禁用、缺少网络配置或协议、限制地址、端口、接口或服务的规则，保留出站规则 | 已纳入构建 |
+| P10 | `0008-relay-startup.patch` | 等待 IPv4 TCP 监听和启用的 IPv4 UDP 绑定就绪再启动分流。IPv6 可选，不等待远端 UDP ASSOCIATE。启动失败时统一调用 `ProxyBridge_Stop`，可通过 `ProxyBridge_GetRelayStartError` 查询端口及 Windows 错误码 | 已纳入构建 |
 
-规则名的哈希算法未改动，因此 `internal/redirector.FirewallRuleNames` 能同时算出自编核心和官方核心的规则名。“清理”功能会把两个都删除。
+规则名的哈希算法未改动，因此 `internal/redirector.FirewallRuleNames` 能同时算出自编核心和官方核心的规则名。“清理”只删除当前程序对应的入站规则，保留同名出站规则。

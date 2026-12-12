@@ -68,7 +68,7 @@ func TestWindowsRoutingE2E(t *testing.T) {
 	}
 	defer func() {
 		for _, name := range redirector.FirewallRuleNames(exe) {
-			_, _ = winsys.DeleteFirewallRule(name)
+			_, _ = winsys.DeleteFirewallRule(exe, name)
 		}
 		_, _ = redirector.StopService(redirector.WinDivertService, 3*time.Second)
 	}()

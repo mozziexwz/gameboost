@@ -49,9 +49,9 @@ var exportNames = []string{
 	"SetConnectionCallback", "SetTrafficLoggingEnabled", "Start", "Stop",
 }
 
-// optionalExports exist only in our patched build (patch P4); the official
-// DLL lacks them.
-var optionalExports = []string{"SetLocalhostProxyPorts"}
+// optionalExports exist only in our patched build (patches P4 and P10); older
+// DLLs may lack either one.
+var optionalExports = []string{"SetLocalhostProxyPorts", "GetRelayStartError"}
 
 // Core is a loaded ProxyBridgeCore.dll. The engine keeps global state, so
 // only one Core should be used per process. Never unload it while worker
@@ -218,10 +218,32 @@ func (c *Core) SetTrafficLoggingEnabled(enable bool) {
 	c.call("SetTrafficLoggingEnabled", boolArg(enable))
 }
 
-// Start begins interception. It returns false when WinDivert cannot be
-// opened; the reason arrives through the log callback.
+// Start begins interception once the required relays are ready.
 func (c *Core) Start() bool {
 	return int32(c.call("Start")) != 0
+}
+
+// RelayStartError reports a failed relay startup, if available (patch P10).
+// Older DLLs and failures unrelated to the relay use the existing diagnostics.
+func (c *Core) RelayStartError() error {
+	addr := c.procs["GetRelayStartError"]
+	if addr == 0 {
+		return nil
+	}
+	var port uint16
+	// A callback during the native call can grow the Go stack.
+	var pin runtime.Pinner
+	pin.Pin(&port)
+	defer pin.Unpin()
+	code, _, _ := syscall.SyscallN(addr, uintptr(unsafe.Pointer(&port)))
+	if uint32(code) == 0 {
+		return nil
+	}
+	protocol := "TCP"
+	if port == 34011 {
+		protocol = "UDP"
+	}
+	return fmt.Errorf("本地 %s 中继端口 %d 启动失败（Windows 错误 %d），请检查端口是否被占用或被系统保留，详细原因见日志", protocol, port, uint32(code))
 }
 
 // Stop ends interception. It blocks while relays drain, which upstream

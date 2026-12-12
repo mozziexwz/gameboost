@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -58,52 +59,103 @@ func firewallInactive(serviceState func(string) (string, error)) bool {
 }
 
 func countFirewallBlocks(keyPath, exePath string) (int, error) {
+	var count int
+	err := visitFirewallRules(keyPath, func(raw string) {
+		if matchesFirewallBlock(raw, exePath) {
+			count++
+		}
+	})
+	return count, err
+}
+
+func visitFirewallRules(keyPath string, visit func(string)) error {
 	key, err := registry.OpenKey(registry.LOCAL_MACHINE, keyPath, registry.QUERY_VALUE|registry.WOW64_64KEY)
 	if errors.Is(err, registry.ErrNotExist) {
-		return 0, nil
+		return nil
 	}
 	if err != nil {
-		return 0, err
+		return err
 	}
 	defer key.Close()
 	names, err := key.ReadValueNames(-1)
 	if err != nil {
-		return 0, err
+		return err
 	}
-	var count int
 	for _, name := range names {
 		rule, _, err := key.GetStringValue(name)
 		if errors.Is(err, registry.ErrNotExist) || errors.Is(err, registry.ErrUnexpectedType) {
 			continue
 		}
 		if err != nil {
-			return count, err
+			return err
 		}
-		if matchesFirewallBlock(rule, exePath) {
-			count++
-		}
+		visit(rule)
 	}
-	return count, nil
+	return nil
 }
 
-func matchesFirewallBlock(rule, exePath string) bool {
-	var app, action, active, direction string
-	for field := range strings.SplitSeq(rule, "|") {
-		key, value, _ := strings.Cut(field, "=")
+type firewallRule struct {
+	name, app, action, direction         string
+	enabled, restrictedScope, hasProfile bool
+	profiles                             uint8
+}
+
+const (
+	profileDomain uint8 = 1 << iota
+	profilePrivate
+	profilePublic
+	profileAll = profileDomain | profilePrivate | profilePublic
+)
+
+func parseFirewallRule(raw string) firewallRule {
+	var r firewallRule
+	for field := range strings.SplitSeq(raw, "|") {
+		key, value, ok := strings.Cut(field, "=")
+		if !ok {
+			continue
+		}
 		switch strings.ToLower(key) {
+		case "name":
+			r.name = value
 		case "app":
-			app = value
+			r.app = value
 		case "action":
-			action = value
+			r.action = value
 		case "active":
-			active = value
+			r.enabled = strings.EqualFold(value, "true")
 		case "dir":
-			direction = value
+			r.direction = value
+		case "protocol":
+			// No Protocol field, Any and 256 all mean every protocol.
+			if value != "" && value != "256" && !strings.EqualFold(value, "any") {
+				r.restrictedScope = true
+			}
+		case "la4", "ra4", "la6", "ra6", "lport", "rport", "if", "iftype", "svc":
+			r.restrictedScope = r.restrictedScope || value != ""
+		case "profile":
+			r.hasProfile = true
+			switch strings.ToLower(value) {
+			case "domain":
+				r.profiles |= profileDomain
+			case "private":
+				r.profiles |= profilePrivate
+			case "public":
+				r.profiles |= profilePublic
+			case "any":
+				r.profiles = profileAll
+			}
 		}
 	}
-	if app == "" || !strings.EqualFold(action, "Block") ||
-		!strings.EqualFold(active, "True") || !strings.EqualFold(direction, "In") {
+	return r
+}
+
+func (r firewallRule) inboundFor(exePath string) bool {
+	if r.app == "" || !strings.EqualFold(r.direction, "In") {
 		return false
+	}
+	app := r.app
+	if strings.EqualFold(app, exePath) {
+		return true
 	}
 	if strings.Contains(app, "%") {
 		if expanded, err := registry.ExpandString(app); err == nil {
@@ -111,6 +163,50 @@ func matchesFirewallBlock(rule, exePath string) bool {
 		}
 	}
 	return strings.EqualFold(filepath.Clean(app), filepath.Clean(exePath))
+}
+
+func matchesFirewallBlock(raw, exePath string) bool {
+	r := parseFirewallRule(raw)
+	return r.enabled && strings.EqualFold(r.action, "Block") && r.inboundFor(exePath)
+}
+
+type relayFirewallRules struct {
+	valid     bool
+	apps      []string // All matching inbound App spellings, including valid rules.
+	staleApps []string
+}
+
+func (s *relayFirewallRules) inspect(raw, name, exePath string) {
+	rule := parseFirewallRule(raw)
+	if !strings.EqualFold(rule.name, name) || !rule.inboundFor(exePath) {
+		return
+	}
+	if !slices.Contains(s.apps, rule.app) {
+		s.apps = append(s.apps, rule.app)
+	}
+	if rule.enabled && strings.EqualFold(rule.action, "Allow") && !rule.restrictedScope && (!rule.hasProfile || rule.profiles == profileAll) {
+		s.valid = true
+	} else if !slices.Contains(s.staleApps, rule.app) {
+		// Preserve the stored spelling, including any environment variables.
+		s.staleApps = append(s.staleApps, rule.app)
+	}
+}
+
+func relayFirewallRuleState(name, exePath string) (relayFirewallRules, error) {
+	var state relayFirewallRules
+	err := visitFirewallRules(localFirewallRules, func(raw string) { state.inspect(raw, name, exePath) })
+	if err != nil {
+		return state, fmt.Errorf("读取防火墙规则失败：%w", err)
+	}
+	return state, nil
+}
+
+func validateFirewallRule(exePath, name string) error {
+	name = strings.TrimSpace(name)
+	if !filepath.IsAbs(exePath) || name == "" || strings.EqualFold(name, "all") {
+		return errors.New("防火墙规则缺少程序路径或规则名")
+	}
+	return nil
 }
 
 // EnsureFirewallRule creates or updates the relay's rule before any sockets
@@ -127,32 +223,68 @@ func ensureFirewallRule(exePath, name string, onInactive func(), serviceState fu
 		}
 		return nil
 	}
-	if !filepath.IsAbs(exePath) || name == "" || strings.EqualFold(name, "all") {
-		return errors.New("防火墙规则缺少程序路径或规则名")
+	if err := validateFirewallRule(exePath, name); err != nil {
+		return err
 	}
-	target := []string{"name=" + name, "dir=in", "program=" + exePath}
-	allow := []string{"action=allow", "enable=yes", "profile=any"}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	args := append([]string{"advfirewall", "firewall", "set", "rule"}, target...)
-	args = append(append(args, "new"), allow...)
-	out, err := runFirewallCommand(ctx, "netsh.exe", args, nil)
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-		args = append([]string{"advfirewall", "firewall", "add", "rule"}, target...)
-		args = append(args, allow...)
-		args = append(args, "description=Allows redirected connections to reach the GAMEBOOST local relay.")
-		out, err = runFirewallCommand(ctx, "netsh.exe", args, nil)
-	}
-	if err != nil {
-		// The service may have stopped between the status query and netsh.
-		if firewallInactive(serviceState) {
-			if onInactive != nil {
-				onInactive()
-			}
-			return nil
+	err := repairRelayRule(name, exePath, relayFirewallRuleState, runFirewallNetsh)
+	if err != nil && firewallInactive(serviceState) {
+		if onInactive != nil {
+			onInactive()
 		}
-		return fmt.Errorf("设置分流中继的防火墙放行规则失败：%w（%s）", err, strings.TrimSpace(decodeFirewallOutput(out)))
+		return nil
+	}
+	return err
+}
+
+func runFirewallNetsh(args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	out, err := runFirewallCommand(ctx, "netsh.exe", append([]string{"advfirewall", "firewall"}, args...), nil)
+	return strings.TrimSpace(decodeFirewallOutput(out)), err
+}
+
+func deleteInboundArgs(name, exePath string) []string {
+	return []string{"delete", "rule", "name=" + name, "dir=in", "program=" + exePath}
+}
+
+func repairRelayRule(name, exePath string, read func(string, string) (relayFirewallRules, error), run func(...string) (string, error)) error {
+	state, err := read(name, exePath)
+	if err != nil {
+		return err
+	}
+	if len(state.staleApps) > 0 {
+		var deleteErr error
+		for _, app := range state.staleApps {
+			if out, err := run(deleteInboundArgs(name, app)...); err != nil && deleteErr == nil {
+				deleteErr = fmt.Errorf("删除旧防火墙规则失败：%w（%s）", err, out)
+			}
+		}
+		// One delete may remove multiple spellings or a valid duplicate too.
+		state, err = read(name, exePath)
+		if err != nil {
+			return err
+		}
+		if len(state.staleApps) > 0 {
+			if deleteErr != nil {
+				return deleteErr
+			}
+			return fmt.Errorf("无法清除失效的防火墙入站规则 %s", name)
+		}
+	}
+	if state.valid {
+		return nil
+	}
+	out, err := run("add", "rule", "name="+name, "dir=in", "program="+exePath,
+		"action=allow", "enable=yes", "profile=any", "description=Allows redirected connections to reach the GAMEBOOST local relay.")
+	if err != nil {
+		return fmt.Errorf("设置分流中继的防火墙放行规则失败：%w（%s）", err, out)
+	}
+	state, err = read(name, exePath)
+	if err != nil {
+		return err
+	}
+	if !state.valid || len(state.staleApps) > 0 {
+		return fmt.Errorf("无法确认防火墙入站规则 %s 已生效", name)
 	}
 	return nil
 }

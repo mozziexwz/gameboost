@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -67,6 +68,99 @@ func TestMatchesFirewallBlock(t *testing.T) {
 		if got := matchesFirewallBlock(tt.rule, path); got != tt.want {
 			t.Errorf("matchesFirewallBlock(%q) = %v, want %v", tt.rule, got, tt.want)
 		}
+	}
+}
+
+func TestDeleteFirewallRuleRejectsInvalidTarget(t *testing.T) {
+	const exe = "C:\\Games\\GAMEBOOST.exe"
+	for _, tc := range []struct{ path, name string }{
+		{"", "relay"}, {"GAMEBOOST.exe", "relay"}, {"C:GAMEBOOST.exe", "relay"},
+		{exe, ""}, {exe, " \t"}, {exe, "all"}, {exe, "  AlL "},
+	} {
+		// Invalid arguments must be rejected before accessing either dependency.
+		if deleted, err := deleteFirewallRule(tc.path, tc.name, nil, nil); deleted || err == nil {
+			t.Errorf("accepted path %q, name %q: deleted=%v err=%v", tc.path, tc.name, deleted, err)
+		}
+	}
+}
+
+type netshExitError int
+
+func (e netshExitError) Error() string { return "netsh failed" }
+func (e netshExitError) ExitCode() int { return int(e) }
+
+func TestDeleteFirewallRuleUsesStoredInboundPaths(t *testing.T) {
+	t.Setenv("GAMEBOOST_TEST_DIR", "C:\\Program Files\\测试")
+	const exe = "C:\\Program Files\\测试\\GAMEBOOST.exe"
+	const app = "%GAMEBOOST_TEST_DIR%\\gameboost.exe"
+	const name = "MSBOOST relay 12345678"
+	read := func(n, path string) (relayFirewallRules, error) {
+		var state relayFirewallRules
+		for _, raw := range []string{
+			"Name=" + name + "|Dir=In|App=" + app + "|Active=TRUE|Action=Allow|",
+			"Name=" + name + "|Dir=In|App=" + app + "|Active=TRUE|Action=Allow|Protocol=256|",
+			"Name=" + name + "|Dir=In|App=" + exe + "|Active=FALSE|Action=Allow|",
+			"Name=" + name + "|Dir=Out|App=" + exe + "|",
+			"Name=" + name + "|Dir=Out|App=%GAMEBOOST_TEST_DIR%\\GAMEBOOST.EXE|",
+			"Name=" + name + "|Dir=In|App=C:\\Other\\GAMEBOOST.exe|",
+			"Name=other|Dir=In|App=%GAMEBOOST_TEST_DIR%\\GAMEBOOST.EXE|",
+		} {
+			state.inspect(raw, n, path)
+		}
+		return state, nil
+	}
+	var calls []string
+	run := func(args ...string) (string, error) {
+		if len(args) != 5 || !slices.Equal(args[:4], []string{"delete", "rule", "name=" + name, "dir=in"}) {
+			t.Fatalf("unscoped deletion: %v", args)
+		}
+		calls = append(calls, args[4])
+		if len(calls) == 2 {
+			return "already removed", netshExitError(1)
+		}
+		return "", nil
+	}
+	deleted, err := deleteFirewallRule(exe, name, read, run)
+	if err != nil || !deleted || !slices.Equal(calls, []string{"program=" + app, "program=" + exe}) {
+		t.Fatalf("deleted=%v err=%v calls=%v", deleted, err, calls)
+	}
+}
+
+func TestDeleteFirewallRuleContinuesAfterError(t *testing.T) {
+	const exe = "C:\\Games\\GAMEBOOST.exe"
+	read := func(string, string) (relayFirewallRules, error) {
+		return relayFirewallRules{apps: []string{exe, strings.ToLower(exe)}}, nil
+	}
+	run := func(args ...string) (string, error) {
+		if args[4] == "program="+exe {
+			return "访问被拒绝", netshExitError(5)
+		}
+		return "", nil
+	}
+	deleted, err := deleteFirewallRule(exe, "relay", read, run)
+	if !deleted || !errors.Is(err, netshExitError(5)) || !strings.Contains(err.Error(), "访问被拒绝") {
+		t.Fatalf("deleted=%v err=%v", deleted, err)
+	}
+}
+
+func TestDeleteFirewallRuleMissing(t *testing.T) {
+	const exe = "C:\\Games\\GAMEBOOST.exe"
+	const name = "MSBOOST relay 12345678"
+	read := func(n, path string) (relayFirewallRules, error) {
+		var state relayFirewallRules
+		state.inspect("Name="+name+"|Dir=Out|App="+exe+"|", n, path)
+		return state, nil
+	}
+	calls := 0
+	run := func(args ...string) (string, error) {
+		calls++
+		if !slices.Equal(args, []string{"delete", "rule", "name=" + name, "dir=in", "program=" + exe}) {
+			t.Fatalf("unsafe fallback: %v", args)
+		}
+		return "没有与指定标准相匹配的规则。", netshExitError(1)
+	}
+	if deleted, err := deleteFirewallRule(exe, name, read, run); deleted || err != nil || calls != 1 {
+		t.Fatalf("deleted=%v err=%v calls=%d", deleted, err, calls)
 	}
 }
 

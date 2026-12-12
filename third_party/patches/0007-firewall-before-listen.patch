@@ -1,105 +1,354 @@
 --- a/ProxyBridge.c
 +++ b/ProxyBridge.c
-@@ -1120,20 +1120,24 @@ DWORD WINAPI cleanup_worker(LPVOID arg)
+@@ -1,4 +1,6 @@
+ #include "pb_internal.h"
++#include <icftypes.h>
++#include <wchar.h>
 
- // Windows Firewall rule for the relay.
- //
+ // Core: shared globals, WinDivert packet loop, lifecycle (Start/Stop), DllMain.
+
+@@ -1118,68 +1120,334 @@
+ }
+
+
+-// Windows Firewall rule for the relay.
+-//
 -// Redirected connections reach the relay as *inbound* traffic on whichever interface the app used.
 -// Windows only prompts to allow an app on the Private profile by default, so on an adapter that is
 -// classified Public (VPN tunnels such as WireGuard/OpenVPN nearly always are) the firewall dropped
 -// the redirected SYN: the Connections log looked normal, but the app timed out and the proxy never
 -// saw it. Add an inbound allow rule for this executable on all profiles (the relay now verifies the
 -// peer address, so this does not open it up to other hosts). Needs elevation; best effort.
-+// Redirected connections reach the relay as inbound traffic. Install the
-+// application's allow rule before either listener binds so Windows does not
-+// prompt and create a blocking rule during the first start.
++// Redirected packets reach the relay as inbound traffic on the adapter the
++// application used, including VPN and Public adapters. Install the program's
++// all-profile allow rule before any relay bind while MpsSvc is active.
++static BOOL fw_service_is_inactive(void)
++{
++    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
++    if (scm == NULL)
++        return FALSE;
++
++    SC_HANDLE service = OpenServiceW(scm, L"MpsSvc", SERVICE_QUERY_STATUS);
++    BOOL inactive;
++    if (service == NULL)
++        inactive = GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST;
++    else
++    {
++        SERVICE_STATUS status;
++        inactive = QueryServiceStatus(service, &status) && status.dwCurrentState == SERVICE_STOPPED;
++        CloseServiceHandle(service);
++    }
++    CloseServiceHandle(scm);
++    return inactive;
++}
++
++typedef struct FW_STALE_APP {
++    struct FW_STALE_APP *next;
++    wchar_t *path;
++} FW_STALE_APP;
++
++typedef struct {
++    BOOL valid;
++    FW_STALE_APP *stale_apps;
++} FW_RULE_STATE;
++
++static void fw_clear_rule_state(FW_RULE_STATE *state)
++{
++    while (state->stale_apps != NULL)
++    {
++        FW_STALE_APP *entry = state->stale_apps;
++        state->stale_apps = entry->next;
++        free(entry->path);
++        free(entry);
++    }
++    state->valid = FALSE;
++}
++
++static LSTATUS fw_remember_stale_app(FW_RULE_STATE *state, const wchar_t *app)
++{
++    for (FW_STALE_APP *entry = state->stale_apps; entry != NULL; entry = entry->next)
++    {
++        if (wcscmp(entry->path, app) == 0)
++            return ERROR_SUCCESS;
++    }
++
++    FW_STALE_APP *entry = malloc(sizeof(*entry));
++    if (entry == NULL)
++        return ERROR_OUTOFMEMORY;
++    entry->path = _wcsdup(app);
++    if (entry->path == NULL)
++    {
++        free(entry);
++        return ERROR_OUTOFMEMORY;
++    }
++    entry->next = state->stale_apps;
++    state->stale_apps = entry;
++    return ERROR_SUCCESS;
++}
++
++static BOOL fw_matches_app(const wchar_t *app, const wchar_t *exe)
++{
++    if (CompareStringOrdinal(app, -1, exe, -1, TRUE) == CSTR_EQUAL)
++        return TRUE;
++    if (wcschr(app, L'%') == NULL)
++        return FALSE;
++    wchar_t expanded[MAX_PATH];
++    DWORD n = ExpandEnvironmentStringsW(app, expanded, _countof(expanded));
++    return n != 0 && n <= _countof(expanded) &&
++        CompareStringOrdinal(expanded, -1, exe, -1, TRUE) == CSTR_EQUAL;
++}
++
++// Read the same local rule fields as the launcher. Omitted Profile and
++// Protocol fields cover all profiles and both relay protocols.
++static LSTATUS fw_inspect_rule(wchar_t *rule, const wchar_t *name, const wchar_t *exe, FW_RULE_STATE *state)
++{
++    const wchar_t *rule_name = NULL, *app = NULL;
++    BOOL enabled = FALSE, inbound = FALSE, allow = FALSE, all_protocols = TRUE;
++    BOOL has_profile = FALSE, restricted_scope = FALSE;
++    int profiles = 0;
++    const int all_profiles = NET_FW_PROFILE2_DOMAIN | NET_FW_PROFILE2_PRIVATE | NET_FW_PROFILE2_PUBLIC;
++    wchar_t *context = NULL;
++
++    for (wchar_t *field = wcstok_s(rule, L"|", &context); field != NULL; field = wcstok_s(NULL, L"|", &context))
++    {
++        wchar_t *value = wcschr(field, L'=');
++        if (value == NULL)
++            continue;
++        *value++ = L'\0';
++        if (_wcsicmp(field, L"Name") == 0) rule_name = value;
++        else if (_wcsicmp(field, L"App") == 0) app = value;
++        else if (_wcsicmp(field, L"Active") == 0) enabled = _wcsicmp(value, L"TRUE") == 0;
++        else if (_wcsicmp(field, L"Dir") == 0) inbound = _wcsicmp(value, L"In") == 0;
++        else if (_wcsicmp(field, L"Action") == 0) allow = _wcsicmp(value, L"Allow") == 0;
++        else if (_wcsicmp(field, L"Protocol") == 0)
++            all_protocols = all_protocols && (*value == L'\0' || wcscmp(value, L"256") == 0 || _wcsicmp(value, L"Any") == 0);
++        else if (_wcsicmp(field, L"LA4") == 0 || _wcsicmp(field, L"RA4") == 0 ||
++                 _wcsicmp(field, L"LA6") == 0 || _wcsicmp(field, L"RA6") == 0 ||
++                 _wcsicmp(field, L"LPort") == 0 || _wcsicmp(field, L"RPort") == 0 ||
++                 _wcsicmp(field, L"IF") == 0 || _wcsicmp(field, L"IFType") == 0 || _wcsicmp(field, L"Svc") == 0)
++            restricted_scope = restricted_scope || *value != 0;
++        else if (_wcsicmp(field, L"Profile") == 0)
++        {
++            has_profile = TRUE;
++            if (_wcsicmp(value, L"Domain") == 0) profiles |= NET_FW_PROFILE2_DOMAIN;
++            else if (_wcsicmp(value, L"Private") == 0) profiles |= NET_FW_PROFILE2_PRIVATE;
++            else if (_wcsicmp(value, L"Public") == 0) profiles |= NET_FW_PROFILE2_PUBLIC;
++            else if (_wcsicmp(value, L"Any") == 0) profiles |= all_profiles;
++        }
++    }
++    if (!inbound || rule_name == NULL || _wcsicmp(rule_name, name) != 0 || app == NULL || !fw_matches_app(app, exe))
++        return ERROR_SUCCESS;
++    if (enabled && !restricted_scope && allow && all_protocols && (!has_profile || profiles == all_profiles))
++    {
++        state->valid = TRUE;
++        return ERROR_SUCCESS;
++    }
++    return fw_remember_stale_app(state, app);
++}
++
++static LSTATUS fw_read_rule_state(const wchar_t *name, const wchar_t *exe, FW_RULE_STATE *state)
++{
++    state->valid = FALSE;
++    state->stale_apps = NULL;
++    HKEY key;
++    LSTATUS result = RegOpenKeyExW(HKEY_LOCAL_MACHINE,
++        L"SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules",
++        0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key);
++    if (result != ERROR_SUCCESS)
++        return result == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : result;
++
++    wchar_t *id = NULL, *data = NULL;
++    DWORD index = 0;
++    unsigned retries = 0;
++    do
++    {
++        // A value may grow after the size query. Refresh both buffer sizes
++        // and retry the same index so that the larger value is still read.
++        DWORD name_max = 0, data_max = 0;
++        result = RegQueryInfoKeyW(key, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &name_max, &data_max, NULL, NULL);
++        if (result != ERROR_SUCCESS)
++            break;
++        wchar_t *larger_id = realloc(id, ((size_t)name_max + 1) * sizeof(*id));
++        if (larger_id == NULL)
++        {
++            result = ERROR_OUTOFMEMORY;
++            break;
++        }
++        id = larger_id;
++        wchar_t *larger_data = realloc(data, (size_t)data_max + sizeof(*data));
++        if (larger_data == NULL)
++        {
++            result = ERROR_OUTOFMEMORY;
++            break;
++        }
++        data = larger_data;
++
++        for (; result == ERROR_SUCCESS; ++index)
++        {
++            DWORD id_size = name_max + 1, size = data_max, type;
++            result = RegEnumValueW(key, index, id, &id_size, NULL, &type, (BYTE *)data, &size);
++            if (result != ERROR_SUCCESS)
++                break;
++            retries = 0;
++            if ((type == REG_SZ || type == REG_EXPAND_SZ) && size % sizeof(*data) == 0)
++            {
++                data[size / sizeof(*data)] = L'\0';
++                result = fw_inspect_rule(data, name, exe, state);
++            }
++        }
++    } while (result == ERROR_MORE_DATA && ++retries < 8);
++
++    free(data);
++    free(id);
++    RegCloseKey(key);
++    if (result == ERROR_NO_MORE_ITEMS)
++        return ERROR_SUCCESS;
++    if (result != ERROR_SUCCESS)
++        fw_clear_rule_state(state);
++    return result;
++}
++
  static DWORD fw_run(const wchar_t *args, DWORD wait_ms)
  {
-+    wchar_t netsh[MAX_PATH];
-+    UINT length = GetSystemDirectoryW(netsh, MAX_PATH);
-+    if (length == 0 || length >= MAX_PATH ||
-+        _snwprintf_s(netsh + length, MAX_PATH - length, _TRUNCATE, L"\\netsh.exe") < 0)
-+        return (DWORD)-1;
-+
-     wchar_t cmd[1400];
+-    wchar_t cmd[1400];
 -    _snwprintf_s(cmd, 1400, _TRUNCATE, L"netsh.exe advfirewall firewall %s", args);
-+    if (_snwprintf_s(cmd, 1400, _TRUNCATE, L"\"%ls\" advfirewall firewall %ls", netsh, args) < 0)
-+        return (DWORD)-1;
++    wchar_t netsh[MAX_PATH];
++    UINT n = GetSystemDirectoryW(netsh, _countof(netsh));
++    if (n == 0 || n + _countof(L"\\netsh.exe") > _countof(netsh))
++        return ERROR_INSUFFICIENT_BUFFER;
++    wcscat_s(netsh, _countof(netsh), L"\\netsh.exe");
++
++    const wchar_t prefix[] = L"netsh.exe advfirewall firewall ";
++    size_t args_len = wcslen(args);
++    if (args_len > 32767 - _countof(prefix))
++        return ERROR_INSUFFICIENT_BUFFER;
++    wchar_t *cmd = malloc((_countof(prefix) + args_len) * sizeof(*cmd));
++    if (cmd == NULL)
++        return ERROR_OUTOFMEMORY;
++    memcpy(cmd, prefix, sizeof(prefix) - sizeof(*cmd));
++    memcpy(cmd + _countof(prefix) - 1, args, (args_len + 1) * sizeof(*cmd));
++
      STARTUPINFOW si; ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
      si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
      PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
 -    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
-+    if (!CreateProcessW(netsh, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
-         return (DWORD)-1;
-     DWORD code = (DWORD)-1;
-     if (WaitForSingleObject(pi.hProcess, wait_ms) == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
-@@ -1141,23 +1145,43 @@ static DWORD fw_run(const wchar_t *args, DWORD wait_ms)
+-        return (DWORD)-1;
+-    DWORD code = (DWORD)-1;
+-    if (WaitForSingleObject(pi.hProcess, wait_ms) == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
+-    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
++    BOOL started = CreateProcessW(netsh, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
++    DWORD start_error = started ? ERROR_SUCCESS : GetLastError();
++    free(cmd);
++    if (!started)
++        return start_error;
++    CloseHandle(pi.hThread);
++
++    DWORD code;
++    DWORD wait = WaitForSingleObject(pi.hProcess, wait_ms);
++    if (wait == WAIT_OBJECT_0)
++    {
++        if (!GetExitCodeProcess(pi.hProcess, &code))
++            code = GetLastError();
++    }
++    else
++    {
++        code = wait == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError();
++        TerminateProcess(pi.hProcess, code);
++    }
++    CloseHandle(pi.hProcess);
      return code;
  }
 
 -static HANDLE g_fw_thread = NULL;
 -
 -static DWORD WINAPI fw_ensure_thread(LPVOID arg)
-+static BOOL fw_skip_stopped_service(void)
- {
+-{
 -    (void)arg;
 -    BOOL elevated = FALSE; HANDLE tok = NULL;
 -    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok))
-+    SC_HANDLE manager = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
-+    if (manager == NULL)
-+        return FALSE;
-+
-+    SC_HANDLE service = OpenServiceW(manager, L"MpsSvc", SERVICE_QUERY_STATUS);
-+    BOOL inactive;
-+    if (service == NULL)
-+    {
-+        inactive = GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST;
-+    }
-+    else
-     {
+-    {
 -        TOKEN_ELEVATION te; DWORD n = 0;
 -        if (GetTokenInformation(tok, TokenElevation, &te, sizeof(te), &n)) elevated = te.TokenIsElevated != 0;
 -        CloseHandle(tok);
-+        SERVICE_STATUS status;
-+        inactive = QueryServiceStatus(service, &status) && status.dwCurrentState == SERVICE_STOPPED;
-+        CloseServiceHandle(service);
-     }
+-    }
 -    if (!elevated) return 0;
-+    CloseServiceHandle(manager);
-+    if (inactive)
-+        log_message("MpsSvc is stopped or missing. Skipping the relay's Windows Firewall rule.");
-+    return inactive;
+-
++static DWORD fw_delete_stale_rules(const wchar_t *name, const FW_STALE_APP *entry)
++{
++    const wchar_t format[] = L"delete rule name=\"%ls\" program=\"%ls\" dir=in";
++    DWORD first_error = ERROR_SUCCESS;
++    for (; entry != NULL; entry = entry->next)
++    {
++        // Use the original App value, including any environment variables.
++        if (wcschr(entry->path, L'"') != NULL)
++            return ERROR_INVALID_DATA;
++        size_t count = _countof(format) + wcslen(name) + wcslen(entry->path);
++        wchar_t *args = malloc(count * sizeof(*args));
++        if (args == NULL)
++            return ERROR_OUTOFMEMORY;
++        int written = _snwprintf_s(args, count, _TRUNCATE, format, name, entry->path);
++        DWORD code = written >= 0 ? fw_run(args, 15000) : ERROR_INSUFFICIENT_BUFFER;
++        free(args);
++        if (first_error == ERROR_SUCCESS)
++            first_error = code;
++    }
++    return first_error;
 +}
 +
-+static BOOL fw_ensure_rule(void)
++static BOOL fw_ensure_active_rule(void)
 +{
-+    if (fw_skip_stopped_service())
-+        return TRUE;
-
      wchar_t exe[MAX_PATH];
-     DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
+-    DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
 -    if (n == 0 || n >= MAX_PATH) return 0;
-+    if (n == 0 || n >= MAX_PATH)
+-
+-    // One rule per executable path; the name carries a hash of the (lower-cased) path.
++    DWORD n = GetModuleFileNameW(NULL, exe, _countof(exe));
++    if (n == 0 || n >= _countof(exe))
 +    {
-+        DWORD code = n == 0 ? GetLastError() : ERROR_INSUFFICIENT_BUFFER;
-+        log_message("Windows Firewall: cannot identify the relay process (exit code %lu)", code);
++        log_message("Windows Firewall: could not read the executable path for the relay rule");
 +        return FALSE;
 +    }
-
-     // One rule per executable path; the name carries a hash of the (lower-cased) path.
++
++    // One rule per path, with the same FNV-1a hash as the launcher.
      unsigned h = 2166136261u;
-@@ -1166,20 +1190,29 @@ static DWORD WINAPI fw_ensure_thread(LPVOID arg)
-     _snwprintf_s(name, 96, _TRUNCATE, L"MSBOOST relay %08x", h);
+     for (const wchar_t *p = exe; *p; p++) { wchar_t c = *p; if (c >= L'A' && c <= L'Z') c += 32; h = (h ^ (unsigned)c) * 16777619u; }
+     wchar_t name[96];
+-    _snwprintf_s(name, 96, _TRUNCATE, L"MSBOOST relay %08x", h);
++    _snwprintf_s(name, _countof(name), _TRUNCATE, L"MSBOOST relay %08x", h);
++
++    FW_RULE_STATE state;
++    LSTATUS result = fw_read_rule_state(name, exe, &state);
++    if (result != ERROR_SUCCESS)
++    {
++        log_message("Windows Firewall: could not read MSBOOST relay %08x (error %ld)", h, result);
++        return FALSE;
++    }
++    if (state.stale_apps != NULL)
++    {
++        DWORD code = fw_delete_stale_rules(name, state.stale_apps);
++        fw_clear_rule_state(&state);
++        // One deletion can already have removed alternate spellings of App.
++        result = fw_read_rule_state(name, exe, &state);
++        if (result != ERROR_SUCCESS || state.stale_apps != NULL)
++        {
++            fw_clear_rule_state(&state);
++            log_message("Windows Firewall: could not remove stale MSBOOST relay %08x (exit code %lu, registry status %ld)", h, code, result);
++            return FALSE;
++        }
++    }
++    if (state.valid)
++        return TRUE;
 
      wchar_t args[1300];
 -    _snwprintf_s(args, 1300, _TRUNCATE, L"show rule name=\"%s\"", name);
 -    if (fw_run(args, 8000) == 0) return 0;             // exit code 0 = the rule already exists
 -
-+    // Repair the core's own rule if it already exists for this image.
-     _snwprintf_s(args, 1300, _TRUNCATE,
+-    _snwprintf_s(args, 1300, _TRUNCATE,
 -        L"add rule name=\"%s\" dir=in action=allow program=\"%s\" enable=yes profile=any "
 -        L"description=\"Lets the MSBOOST launcher's local relay receive redirected game connections on every network profile (VPN adapters are Public).\"",
-+        L"set rule name=\"%ls\" dir=in program=\"%ls\" new action=allow enable=yes profile=any",
++    _snwprintf_s(args, _countof(args), _TRUNCATE,
++        L"add rule name=\"%ls\" dir=in action=allow program=\"%ls\" enable=yes profile=any "
++        L"description=\"Allows redirected connections to reach the GAMEBOOST local relay.\"",
          name, exe);
 -    if (fw_run(args, 15000) == 0)
 -        log_message("Windows Firewall: added an inbound allow rule for %ls on all network profiles "
@@ -108,48 +357,58 @@
 -        log_message("Windows Firewall: could not add the inbound rule for the relay. If proxying stops working on a "
 -                    "VPN or Public network, allow %ls through the firewall for all profiles.", exe);
 -    return 0;
-+    DWORD code = fw_run(args, 8000);
-+    if (code == 1)   // no matching rule
-+    {
-+        _snwprintf_s(args, 1300, _TRUNCATE,
-+            L"add rule name=\"%ls\" dir=in action=allow program=\"%ls\" enable=yes profile=any "
-+            L"description=\"Allows redirected connections to reach the GAMEBOOST local relay.\"",
-+            name, exe);
-+        code = fw_run(args, 15000);
-+    }
++    DWORD code = fw_run(args, 15000);
 +    if (code != 0)
 +    {
-+        if (fw_skip_stopped_service())
-+            return TRUE;
-+        log_message("Windows Firewall: could not enable the inbound allow rule for the relay (exit code %lu)", code);
++        log_message("Windows Firewall: could not add MSBOOST relay %08x (exit code %lu)", h, code);
 +        return FALSE;
 +    }
++    result = fw_read_rule_state(name, exe, &state);
++    BOOL verified = result == ERROR_SUCCESS && state.valid && state.stale_apps == NULL;
++    fw_clear_rule_state(&state);
++    if (!verified)
++    {
++        log_message("Windows Firewall: could not verify MSBOOST relay %08x (registry status %ld)", h, result);
++        return FALSE;
++    }
++    log_message("Windows Firewall: added MSBOOST relay %08x on all network profiles", h);
++    return TRUE;
++}
 +
-+    log_message("Windows Firewall: inbound allow rule ready for the relay");
++static BOOL fw_ensure_rule(void)
++{
++    if (!fw_service_is_inactive())
++    {
++        if (fw_ensure_active_rule())
++            return TRUE;
++        if (!fw_service_is_inactive())
++            return FALSE;
++    }
++    log_message("Windows Firewall: MpsSvc is stopped or absent, skipping the relay rule");
 +    return TRUE;
  }
 
  PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
-@@ -1190,6 +1223,9 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
-     if (running)
-         return FALSE;
+@@ -1188,6 +1456,9 @@
+     INT16 priority = 123;
 
-+    if (!fw_ensure_rule())
+     if (running)
 +        return FALSE;
 +
++    if (!fw_ensure_rule())
+         return FALSE;
+
      InitializeSRWLock(&lock);
-     dns_cache_init();
-     udp_direct_reset();
-@@ -1198,8 +1234,6 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
+@@ -1197,8 +1468,6 @@
+     running = TRUE;
 
      relay_pool_start();   // optional: connections fall back to blocking relay threads without it
-
--    g_fw_thread = CreateThread(NULL, 0, fw_ensure_thread, NULL, 0, NULL);
 -
+-    g_fw_thread = CreateThread(NULL, 0, fw_ensure_thread, NULL, 0, NULL);
+
      proxy_thread = CreateThread(NULL, 1, local_proxy_server, NULL, 0, NULL);
      if (proxy_thread == NULL)
-     {
-@@ -1425,13 +1459,6 @@ PROXYBRIDGE_API BOOL ProxyBridge_Stop(void)
+@@ -1425,13 +1694,6 @@
      for (int i = 0; i < 700 && g_handler_threads > 0; i++) Sleep(50);    // up to 35 s
      if (g_handler_threads > 0) log_message("Stop: %ld connection thread(s) still running", (long)g_handler_threads);
 

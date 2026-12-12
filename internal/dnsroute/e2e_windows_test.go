@@ -228,7 +228,7 @@ func testLoopbackDomain(t *testing.T) {
 	}
 	defer func() {
 		for _, name := range redirector.FirewallRuleNames(exe) {
-			_, _ = winsys.DeleteFirewallRule(name)
+			_, _ = winsys.DeleteFirewallRule(exe, name)
 		}
 	}()
 	core, err := redirector.Load(filepath.Join(filepath.Dir(divertDLL(t)), "ProxyBridgeCore.dll"))

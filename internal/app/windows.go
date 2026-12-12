@@ -174,8 +174,9 @@ func EnvironmentLines() []string {
 	}
 	return append(lines, snap.Lines()...)
 }
-func (a coreAdapter) Start() bool { return a.core.Start() }
-func (a coreAdapter) Stop() bool  { return a.core.Stop() }
+func (a coreAdapter) RelayStartError() error { return a.core.RelayStartError() }
+func (a coreAdapter) Start() bool            { return a.core.Start() }
+func (a coreAdapter) Stop() bool             { return a.core.Stop() }
 
 type windowsSystem struct {
 	exePath string
@@ -292,7 +293,7 @@ func (w windowsSystem) Cleanup(exePath string) []string {
 		reportedRule = true
 	}
 	for _, name := range redirector.FirewallRuleNames(exePath) {
-		deleted, err := winsys.DeleteFirewallRule(name)
+		deleted, err := winsys.DeleteFirewallRule(exePath, name)
 		if err != nil {
 			report = append(report, err.Error())
 			reportedRule = true

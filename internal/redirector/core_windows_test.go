@@ -3,8 +3,10 @@
 package redirector
 
 import (
+	"fmt"
 	"os"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -29,6 +31,28 @@ func coreDLL(t *testing.T) string {
 	return ""
 }
 
+func TestRelayStartError(t *testing.T) {
+	core := &Core{procs: make(map[string]uintptr)}
+	if err := core.RelayStartError(); err != nil {
+		t.Fatalf("legacy DLL: %v", err)
+	}
+	core.procs["GetRelayStartError"] = syscall.NewCallback(func(out *uint16) uintptr { return 0 })
+	if err := core.RelayStartError(); err != nil {
+		t.Fatalf("non-relay failure: %v", err)
+	}
+	for port, protocol := range map[uint16]string{34010: "TCP", 34011: "UDP"} {
+		core.procs["GetRelayStartError"] = syscall.NewCallback(func(out *uint16) uintptr {
+			*out = port
+			return 10013
+		})
+		err := core.RelayStartError()
+		if err == nil || !strings.Contains(err.Error(), protocol) ||
+			!strings.Contains(err.Error(), fmt.Sprint(port)) || !strings.Contains(err.Error(), "10013") {
+			t.Fatalf("relay %s %d: %v", protocol, port, err)
+		}
+	}
+}
+
 // TestCoreABI exercises configuration calls without Start, so it needs no
 // elevation and never touches WinDivert, the firewall or network traffic.
 func TestCoreABI(t *testing.T) {
@@ -38,6 +62,12 @@ func TestCoreABI(t *testing.T) {
 	}
 	core.EnableLogs(true)
 	defer core.EnableLogs(false)
+	if os.Getenv("MSBOOST_CORE_DLL") != "" && core.procs["GetRelayStartError"] == 0 {
+		t.Fatal("patched DLL missing GetRelayStartError")
+	}
+	if err := core.RelayStartError(); err != nil {
+		t.Fatalf("before startup: %v", err)
+	}
 
 	proxyID, err := core.AddProxyConfig(ProxySOCKS5, "127.0.0.1", 10086, "user", "password", true)
 	if err != nil {

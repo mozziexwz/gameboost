@@ -26,13 +26,15 @@ export function Rules(props: {overview: Overview, refresh: () => Promise<void>, 
         : folders ? [folderText, setFolderText] : [processText, setProcessText]
     const processesDirty = processText !== savedProcesses
     const foldersDirty = folderText !== savedFolders
-    const dirty = ip ? targetText !== savedTargets : processesDirty || foldersDirty
+    const processRulesDirty = processesDirty || foldersDirty
+    const ipDirty = targetText !== savedTargets
+    const currentDirty = ip ? ipDirty : processRulesDirty
     const label = ip ? '目标 IP' : folders ? '加速文件夹' : '加速进程'
 
     useEffect(() => {
-        onDirtyChange(dirty)
+        onDirtyChange(processRulesDirty || ipDirty)
         return () => onDirtyChange(false)
-    }, [dirty, onDirtyChange])
+    }, [processRulesDirty, ipDirty, onDirtyChange])
 
     const run = async (fn: () => Promise<void>, reload = true) => {
         setMessage(null)
@@ -82,9 +84,9 @@ export function Rules(props: {overview: Overview, refresh: () => Promise<void>, 
             <Card className="fill rules-card" title={ip ? '目标 IP' : '进程规则'} actions={
                 <div className="segmented compact" role="group" aria-label="代理模式">
                     <button className={!ip ? 'on' : ''} aria-pressed={!ip} disabled={!idle || working}
-                            onClick={() => run(() => api.setMode('process'))}>进程模式</button>
+                            onClick={() => run(() => api.setMode('process'))}>进程模式{processRulesDirty && ' *'}</button>
                     <button className={ip ? 'on' : ''} aria-pressed={ip} disabled={!idle || working}
-                            onClick={() => run(() => api.setMode('ip'))}>IP 模式</button>
+                            onClick={() => run(() => api.setMode('ip'))}>IP 模式{ipDirty && ' *'}</button>
                 </div>
             }>
                 <div className="route-choice">
@@ -107,8 +109,8 @@ export function Rules(props: {overview: Overview, refresh: () => Promise<void>, 
                           spellCheck={false} disabled={!idle || working}/>
                 <div className="form-actions">
                     {!ip && <button onClick={pick} disabled={!idle || working}>{folders ? '选择文件夹…' : '选择程序…'}</button>}
-                    <button className="primary" onClick={save} disabled={!idle || working || !dirty}>保存</button>
-                    {dirty && <span className="unsaved small" role="status">有未保存修改</span>}
+                    <button className="primary" onClick={save} disabled={!idle || working || !currentDirty}>保存</button>
+                    {currentDirty && <span className="unsaved small" role="status">有未保存修改</span>}
                     {!idle && <span className="muted small">停止加速后可修改分流规则。</span>}
                 </div>
             </Card>

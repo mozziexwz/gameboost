@@ -51,6 +51,7 @@ type fakeRedirector struct {
 	failRuleCall int // 1-based AddProxyRule call that fails; 0 = never
 	ruleCalls    int
 	startFails   bool
+	relayErr     error
 	rules        map[uint32]string
 	proxies      map[uint32]bool
 
@@ -156,6 +157,7 @@ func (r *fakeRedirector) DeleteRule(id uint32) bool {
 	return ok
 }
 
+func (r *fakeRedirector) RelayStartError() error { return r.relayErr }
 func (r *fakeRedirector) Start() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -711,9 +713,8 @@ func TestStateGuards(t *testing.T) {
 	if _, err := h.c.Cleanup("x.exe"); !errors.Is(err, ErrRunning) {
 		t.Fatalf("cleanup while running: %v", err)
 	}
-	h.c.Shutdown()
-	if h.c.Status().State != StateIdle {
-		t.Fatal("Shutdown must stop acceleration")
+	if err := h.c.Stop(); err != nil {
+		t.Fatal(err)
 	}
 	if err := h.c.SelectConfig("日本中转.json"); err != nil {
 		t.Fatal(err)
@@ -1357,6 +1358,225 @@ func TestCheckKeepsIndependentExitFailures(t *testing.T) {
 			if r.ExitIPError != "mock IP lookup failure" || r.Exit.Compact() != "未测得：目标拒绝连接" || r.Entrance.SuccessCount == 0 {
 				t.Fatalf("%s: exit IP %q, latency %q", transport, r.ExitIPError, r.Exit.Compact())
 			}
+		})
+	}
+}
+
+func TestRelayFailureRollsBackProtectedSession(t *testing.T) {
+	h := newHarness(t, func(h *harness) {
+		h.proxies = func() []sysproxy.Endpoint { return []sysproxy.Endpoint{endpoint("127.0.0.1:10808")} }
+	})
+	h.red.startFails = true
+	h.red.relayErr = errors.New("本地 UDP 中继端口 34011 启动失败（Windows 错误 10013）")
+	dnsClosed := 0
+	h.c.deps.StartDNS = func(probe.Proxy, []doh.Flow) (io.Closer, error) {
+		return testDNSProtection{
+			closeFunc: func() error {
+				if h.sys.driverStops != 0 {
+					t.Error("driver stopped before DNS")
+				}
+				dnsClosed++
+				return nil
+			},
+			flush: func() { t.Fatal("flushed for a failed session") },
+		}, nil
+	}
+	if _, err := h.c.Start(); !errors.Is(err, h.red.relayErr) {
+		t.Fatalf("start: %v", err)
+	}
+	if st := h.c.Status(); st.State != StateIdle || st.LastError != h.red.relayErr.Error() {
+		t.Fatalf("status: %+v", st)
+	}
+	calls, rules, proxies := h.red.snapshot()
+	if rules != 0 || proxies != 0 || dnsClosed != 1 || h.sys.driverStops != 1 || h.red.traceFn != nil {
+		t.Fatalf("incomplete rollback: %v, DNS closed=%d, driver stops=%d", calls, dnsClosed, h.sys.driverStops)
+	}
+	want := []string{"start", "delete-rule 4", "localhost-ports []", "delete-rule 3", "delete-proxy 2", "delete-proxy 1"}
+	if len(calls) < len(want) || !slices.Equal(calls[len(calls)-len(want):], want) {
+		t.Fatalf("rollback order: %v", calls)
+	}
+	h.allEnginesClosed(t)
+	h.red.startFails = false
+	h.red.relayErr = nil
+	h.c.deps.StartDNS = nil
+	if _, err := h.c.Start(); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	h.c.Shutdown()
+	h.allEnginesClosed(t)
+}
+
+type pausedSystem struct {
+	*fakeSystem
+	pause func()
+}
+
+func (s pausedSystem) Cleanup(path string) []string { s.pause(); return s.fakeSystem.Cleanup(path) }
+func (s pausedSystem) FixConflict(fix string) ([]string, error) {
+	s.pause()
+	return s.fakeSystem.FixConflict(fix)
+}
+
+func TestShutdownDrainsOperations(t *testing.T) {
+	for _, op := range []string{"start", "stop", "cleanup", "fix"} {
+		t.Run(op, func(t *testing.T) {
+			h := newHarness(t, nil)
+			entered, resume := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			defer release()
+			pause := func() { close(entered); <-resume }
+			var run func() error
+			switch op {
+			case "start":
+				h.sys.ensureRule = func() error { pause(); return nil }
+				run = func() error { _, err := h.c.Start(); return err }
+			case "stop":
+				h.c.deps.StartDNS = func(probe.Proxy, []doh.Flow) (io.Closer, error) {
+					return closeFunc(func() error { pause(); return nil }), nil
+				}
+				if _, err := h.c.Start(); err != nil {
+					t.Fatal(err)
+				}
+				run = h.c.Stop
+			case "cleanup":
+				h.c.deps.System = pausedSystem{h.sys, pause}
+				run = func() error { _, err := h.c.Cleanup("test.exe"); return err }
+			case "fix":
+				h.c.deps.System = pausedSystem{h.sys, pause}
+				run = func() error { _, err := h.c.FixConflict("proxybridge"); return err }
+			}
+			result := make(chan error, 1)
+			go func() { result <- run() }()
+			select {
+			case <-entered:
+			case err := <-result:
+				t.Fatalf("operation did not pause: %v", err)
+			case <-time.After(3 * time.Second):
+				t.Fatal("operation stalled")
+			}
+			if _, err := h.c.Start(); !errors.Is(err, ErrBusy) {
+				t.Errorf("concurrent start: %v", err)
+			}
+			if err := h.c.Stop(); !errors.Is(err, ErrBusy) {
+				t.Errorf("concurrent stop: %v", err)
+			}
+			if _, err := h.c.Cleanup("other"); !errors.Is(err, ErrBusy) {
+				t.Errorf("concurrent cleanup: %v", err)
+			}
+			if _, err := h.c.FixConflict("proxybridge"); !errors.Is(err, ErrBusy) {
+				t.Errorf("concurrent fix: %v", err)
+			}
+			if _, err := h.c.Check(t.Context()); !errors.Is(err, ErrBusy) {
+				t.Errorf("concurrent check: %v", err)
+			}
+			if op == "cleanup" || op == "fix" {
+				for _, err := range []error{h.c.SelectConfig("直连.json"), h.c.DeleteConfig("直连.json"), h.c.SetTransport(engine.TransportUDP)} {
+					if !errors.Is(err, ErrBusy) {
+						t.Errorf("maintenance allowed config edit: %v", err)
+					}
+				}
+			}
+			done := make(chan struct{})
+			go func() { h.c.Shutdown(); close(done) }()
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				h.c.mu.Lock()
+				quitting := h.c.quitting
+				h.c.mu.Unlock()
+				if quitting {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("shutdown not initiated")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			select {
+			case <-done:
+				t.Fatal("shutdown returned before operation finished")
+			default:
+			}
+			release()
+			if err := <-result; err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("shutdown did not finish")
+			}
+			h.c.Shutdown()
+			if st := h.c.Status(); st.State != StateIdle {
+				t.Fatalf("after shutdown: %+v", st)
+			}
+			if (op == "start" || op == "stop") && h.sys.driverStops != 1 {
+				t.Fatalf("driver stopped %d times", h.sys.driverStops)
+			}
+			h.allEnginesClosed(t)
+			if _, err := h.c.Start(); !errors.Is(err, ErrBusy) {
+				t.Errorf("restart after shutdown: %v", err)
+			}
+			for _, err := range []error{
+				h.c.DeleteConfig("直连.json"), h.c.SelectConfig("直连.json"), h.c.SetTransport(engine.TransportUDP),
+				h.c.SetMode(store.ModeIP), h.c.SetProcessRules(nil, nil), h.c.SetTargets(nil),
+			} {
+				if !errors.Is(err, ErrBusy) {
+					t.Errorf("edit after shutdown: %v", err)
+				}
+			}
+			if _, err := h.c.Check(t.Context()); !errors.Is(err, ErrBusy) {
+				t.Errorf("check after shutdown: %v", err)
+			}
+			if _, err := h.c.Cleanup("test"); !errors.Is(err, ErrBusy) {
+				t.Errorf("cleanup after shutdown: %v", err)
+			}
+			if _, err := h.c.FixConflict("proxybridge"); !errors.Is(err, ErrBusy) {
+				t.Errorf("fix after shutdown: %v", err)
+			}
+		})
+	}
+}
+
+func TestShutdownDoesNotWaitForNetworkCheck(t *testing.T) {
+	for _, running := range []bool{false, true} {
+		t.Run(fmt.Sprintf("running=%t", running), func(t *testing.T) {
+			h := newHarness(t, nil)
+			if running {
+				if _, err := h.c.Start(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			entered, resume := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			defer release()
+			h.c.deps.Checks.ExitIP = func(context.Context, probe.Proxy) (string, error) { close(entered); <-resume; return "192.0.2.1", nil }
+			checked := make(chan error, 1)
+			go func() { _, err := h.c.Check(t.Context()); checked <- err }()
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("check did not start")
+			}
+			if !running {
+				if _, err := h.c.Cleanup("test"); !errors.Is(err, ErrBusy) {
+					t.Errorf("cleanup during check: %v", err)
+				}
+				if _, err := h.c.FixConflict("proxybridge"); !errors.Is(err, ErrBusy) {
+					t.Errorf("repair during check: %v", err)
+				}
+			}
+			done := make(chan struct{})
+			go func() { h.c.Shutdown(); close(done) }()
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("shutdown blocked by check")
+			}
+			release()
+			if err := <-checked; err != nil {
+				t.Fatal(err)
+			}
+			h.allEnginesClosed(t)
 		})
 	}
 }

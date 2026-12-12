@@ -3,12 +3,12 @@
 package winsys
 
 import (
+	"context"
 	"errors"
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
@@ -124,24 +124,44 @@ func AcquireInstance(name string) (release func(), err error) {
 	return func() { windows.CloseHandle(h) }, nil
 }
 
-// DeleteFirewallRule removes an inbound rule by name with netsh (needs
-// elevation). A rule that does not exist is not an error.
-func DeleteFirewallRule(name string) (deleted bool, err error) {
-	cmd := exec.Command("netsh.exe", "advfirewall", "firewall", "delete", "rule", "name="+name)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
-	out, err := cmd.CombinedOutput()
-	if err == nil {
-		return true, nil
-	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-		// netsh exits 1 with "No rules match the specified criteria."
-		return false, nil
-	}
-	return false, fmt.Errorf("删除防火墙规则失败：%v（%s）", err, strings.TrimSpace(decodeFirewallOutput(out)))
+// DeleteFirewallRule removes the named local inbound rules for exePath.
+// A missing rule is not an error.
+func DeleteFirewallRule(exePath, name string) (bool, error) {
+	return deleteFirewallRule(exePath, name, relayFirewallRuleState, runFirewallNetsh)
 }
 
-// DeleteFirewallRulesWithPrefix removes every rule whose display name starts
+func deleteFirewallRule(exePath, name string, read func(string, string) (relayFirewallRules, error), run func(...string) (string, error)) (bool, error) {
+	if err := validateFirewallRule(exePath, name); err != nil {
+		return false, err
+	}
+	state, err := read(name, exePath)
+	if err != nil {
+		return false, err
+	}
+	// netsh can require the literal App value, including %ProgramFiles%.
+	apps := state.apps
+	if len(apps) == 0 {
+		apps = []string{exePath}
+	}
+	var deleted bool
+	var failures []error
+	for _, app := range apps {
+		out, err := run(deleteInboundArgs(name, app)...)
+		if err == nil {
+			deleted = true
+			continue
+		}
+		// netsh exits 1 for no match, including duplicates already removed.
+		var exitErr interface{ ExitCode() int }
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+			continue
+		}
+		failures = append(failures, fmt.Errorf("删除防火墙规则失败：%w（%s）", err, out))
+	}
+	return deleted, errors.Join(failures...)
+}
+
+// DeleteFirewallRulesWithPrefix removes every inbound rule whose display name starts
 // with prefix and returns the removed names (needs elevation). It goes
 // through Get-NetFirewallRule because netsh's listing is localized.
 func DeleteFirewallRulesWithPrefix(prefix string) ([]string, error) {
@@ -150,12 +170,12 @@ func DeleteFirewallRulesWithPrefix(prefix string) ([]string, error) {
 	}
 	// A name is printed only after its rule is gone; a failed removal stops
 	// the script with a non-zero exit code.
-	script := "Get-NetFirewallRule -DisplayName '" + prefix + "*' -ErrorAction SilentlyContinue | " +
+	script := "Get-NetFirewallRule -Direction Inbound -DisplayName '" + prefix + "*' -ErrorAction SilentlyContinue | " +
 		"ForEach-Object { $_ | Remove-NetFirewallRule -ErrorAction Stop; $_.DisplayName }"
-	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
-	out, err := cmd.CombinedOutput()
-	names, rest := parseRuleNames(string(out), prefix)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	out, err := runFirewallCommand(ctx, filepath.Join("WindowsPowerShell", "v1.0", "powershell.exe"), []string{"-NoProfile", "-NonInteractive", "-Command", script}, nil)
+	names, rest := parseRuleNames(decodeFirewallOutput(out), prefix)
 	if err != nil {
 		return names, fmt.Errorf("删除防火墙规则失败：%v（%s）", err, rest)
 	}
