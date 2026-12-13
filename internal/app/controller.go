@@ -941,11 +941,14 @@ func (c *Controller) stop() error {
 	}
 	c.state = StateStopping
 	sess, red := c.session, c.red
+	restoreProxy := c.settings.SystemProxy || sess.local != nil
 	c.mu.Unlock()
 	c.emit()
 	var restoreErr error
-	if sess.local != nil {
+	if restoreProxy {
 		_, restoreErr = c.restoreProxy()
+	}
+	if sess.local != nil {
 		sess.local.Close()
 	}
 	if sess.takeover != nil {

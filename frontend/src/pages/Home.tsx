@@ -78,7 +78,10 @@ export function Home(props: {
     const blocking = o.conflicts.filter(c => c.blocking)
     const [switching, setSwitching] = useState(false)
     const [warnings, setWarnings] = useState<string[]>([])
-    const [error, setError] = useState('')
+    // A retry can fail with the same text before React renders the clear.
+    // Reset paging only on a new failure, never on an overview refresh.
+    const [error, updateError] = useState({id: 0, message: ''})
+    const setError = (message: string) => updateError(prev => ({id: message ? prev.id + 1 : prev.id, message}))
     const [fixing, setFixing] = useState('')
     const [fixReport, setFixReport] = useState<string[]>([])
 
@@ -194,7 +197,8 @@ export function Home(props: {
 
     return (
         <div className="page home">
-            <HomeAlerts>
+            <HomeAlerts key={error.id}>
+                {error.message && <Banner kind="error" onClose={() => setError('')}>{error.message}</Banner>}
                 {props.notices}
                 {o.lockError && <Banner kind="error">{o.lockError}</Banner>}
                 {!o.elevated && <Banner kind="error">程序没有以管理员身份运行，无法开始加速。请右键程序选择“以管理员身份运行”。</Banner>}
@@ -203,7 +207,6 @@ export function Home(props: {
                     <Banner key={c.message} kind={c.blocking ? 'error' : 'warn'} action={fixAction(c.fix)}>{c.message}</Banner>
                 ))}
                 {fixReport.length > 0 && <Banner kind="info" onClose={() => setFixReport([])}>{fixReport.join('；')}</Banner>}
-                {error && <Banner kind="error" onClose={() => setError('')}>{error}</Banner>}
                 {warnings.map(w => <Banner key={w} kind="warn" onClose={() => setWarnings(ws => ws.filter(x => x !== w))}>{w}</Banner>)}
                 {props.check.result?.dnsError && (
                     <Banner kind="warn" action={{label: '详情', onClick: props.goCheck}}>

@@ -24,6 +24,80 @@ type proxyFixture struct {
 func (p *proxyFixture) Apply(addr string) error  { return p.apply(addr) }
 func (p *proxyFixture) Restore() (string, error) { p.restores++; return "restored", nil }
 
+func TestSystemProxyPollLosesSession(t *testing.T) {
+	for _, when := range []string{"before", "during"} {
+		for _, replacement := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/replaced=%t", when, replacement), func(t *testing.T) {
+				owner := &proxyTakeover{}
+				h := newHarness(t, nil)
+				c := h.c
+				c.state, c.session, c.red = StateRunning, &session{takeover: owner}, h.red
+				var next *session
+				if replacement {
+					next = &session{takeover: &proxyTakeover{}}
+				}
+				if when == "before" {
+					c.session = next
+				}
+				reads := 0
+				c.deps.SystemProxies = func() []sysproxy.Endpoint {
+					reads++
+					c.mu.Lock()
+					c.session = next
+					c.mu.Unlock()
+					return []sysproxy.Endpoint{endpoint("127.0.0.1:7890")}
+				}
+				c.pollSystemProxy(owner)
+				if (reads == 1) != (when == "during") || reads > 1 {
+					t.Fatalf("unexpected system proxy reads: %d", reads)
+				}
+				if calls, _, _ := h.red.snapshot(); len(calls) != 0 || len(owner.endpoints) != 0 {
+					t.Fatalf("stale poll updated redirector: %v", calls)
+				}
+			})
+		}
+	}
+}
+
+func TestMissingLocalListenerStillRestores(t *testing.T) {
+	for _, action := range []string{"toggle", "stop"} {
+		t.Run(action, func(t *testing.T) {
+			h := newHarness(t, nil)
+			c := h.c
+			defer c.Shutdown()
+			p := &proxyFixture{apply: func(string) error { return nil }}
+			c.deps.ProxySettings = p
+			if err := c.SetSystemProxy(true); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.Start(); err != nil {
+				t.Fatal(err)
+			}
+			c.mu.Lock()
+			local := c.session.local
+			c.session.local = nil
+			c.mu.Unlock()
+			local.Close()
+			if action == "toggle" {
+				if err := c.SetSystemProxy(false); err != nil {
+					t.Fatal(err)
+				}
+				if c.Status().State != StateRunning || c.Settings().SystemProxy || p.restores != 1 {
+					t.Fatal("hot switch did not restore the proxy and keep routing active")
+				}
+			}
+			if err := c.Stop(); err != nil {
+				t.Fatal(err)
+			}
+			saved, err := c.deps.Layout.LoadSettings()
+			if err != nil || saved.SystemProxy != (action == "stop") || p.restores != 1 {
+				t.Fatal(err, saved.SystemProxy, p.restores)
+			}
+			h.allEnginesClosed(t)
+		})
+	}
+}
+
 func TestHybridSystemProxy(t *testing.T) {
 	for _, mode := range []store.RouteMode{store.ModeIP, store.ModeProcess} {
 		t.Run(string(mode), func(t *testing.T) {

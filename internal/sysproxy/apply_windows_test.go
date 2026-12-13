@@ -5,8 +5,37 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
+
+func TestInvalidBackupShowsPathAndPreservesFile(t *testing.T) {
+	for name, data := range map[string]string{
+		"syntax":  `{"private":"do-not-display",`,
+		"missing": `{"version":1,"appliedServer":"127.0.0.1:8888","private":"do-not-display"}`,
+		"address": `{"version":1,"appliedServer":"0.0.0.0:8888","previous":{},"private":"do-not-display"}`,
+		"version": `{"version":2,"appliedServer":"127.0.0.1:8888","previous":{},"private":"do-not-display"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "系统代理 备份.json")
+			if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			m := Manager{path: path,
+				read:  func() (SystemSnapshot, error) { t.Fatal("read registry"); return SystemSnapshot{}, nil },
+				write: func(SystemSnapshot) error { t.Fatal("wrote registry"); return nil },
+			}
+			_, err := m.Restore()
+			if err == nil || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "未自动恢复") ||
+				!strings.Contains(err.Error(), "Windows") || strings.Contains(err.Error(), "do-not-display") {
+				t.Fatalf("unexpected diagnostic: %v", err)
+			}
+			if got, err := os.ReadFile(path); err != nil || string(got) != data {
+				t.Fatalf("backup changed: %v", err)
+			}
+		})
+	}
+}
 
 func TestProxyRecovery(t *testing.T) {
 	one, zero := uint32(1), uint32(0)

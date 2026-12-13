@@ -123,7 +123,7 @@ func (m *Manager) Restore() (string, error) {
 			return "", err
 		}
 		if json.Unmarshal(data, &b) != nil || b == nil || b.Previous == nil || b.Version != 1 || !validLocal(b.AppliedServer) {
-			return "", errors.New("系统代理备份无效，已保留原文件")
+			return "", fmt.Errorf("备份无效，未自动恢复。请检查 Windows 系统代理设置。已保留原文件：%s", m.path)
 		}
 	}
 	cur, err := m.read()

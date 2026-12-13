@@ -136,14 +136,22 @@ func (c *Controller) watchSystemProxy(t *proxyTakeover) {
 				return
 			case <-tick.C:
 			}
-			t.refresh.Lock()
-			c.mu.Lock()
-			local := c.session.local
-			c.mu.Unlock()
-			c.refreshTakeover(t, local)
-			t.refresh.Unlock()
+			c.pollSystemProxy(t)
 		}
 	}()
+}
+
+func (c *Controller) pollSystemProxy(t *proxyTakeover) {
+	t.refresh.Lock()
+	defer t.refresh.Unlock()
+	c.mu.Lock()
+	if c.state != StateRunning || c.session == nil || c.session.takeover != t {
+		c.mu.Unlock()
+		return
+	}
+	local := c.session.local
+	c.mu.Unlock()
+	c.refreshTakeover(t, local)
 }
 
 // updateTakeoverLocked rewrites the rule for the current endpoints and the
@@ -216,7 +224,8 @@ func (c *Controller) refreshTakeover(t *proxyTakeover, local *sysproxy.Server) {
 	eps := c.externalSystemProxies(local)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.state != StateRunning || c.session.takeover != t || (!t.retry && sysproxy.Equal(eps, t.endpoints)) {
+	// Reading system settings can block. Recheck ownership before editing rules.
+	if c.state != StateRunning || c.session == nil || c.session.takeover != t || (!t.retry && sysproxy.Equal(eps, t.endpoints)) {
 		return
 	}
 	programs, _ := c.settings.RouteRule()
@@ -336,7 +345,9 @@ func (c *Controller) SetSystemProxy(on bool) error {
 		if _, err := c.restoreProxy(); err != nil {
 			return errors.Join(err, c.deps.Layout.SaveSettings(prev))
 		}
-		sess.local.Close()
+		if sess.local != nil {
+			sess.local.Close()
+		}
 	}
 	c.mu.Lock()
 	c.settings = next
