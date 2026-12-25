@@ -7,7 +7,14 @@
 3. 在仓库根目录用 `git apply --directory=.cache/core-src` 按文件名顺序应用补丁；
 4. 用反向检查确认每个补丁确实生效。
 
-补丁文件按 LF 换行生成。
+补丁文件按 LF 换行生成。当前基线为上游 [v4.4.0_Windows](https://github.com/InterceptSuite/ProxyBridge/releases/tag/v4.4.0_Windows)，子模块固定在 `3e611b87a0aee2fcee79966b5c498d7b7c83fcc0`。
+
+## 4.4.0 适配与验证
+
+- 新版 AddRule 和 EditRule 最后一个参数控制每条规则的回环代理。正式程序传 FALSE，只有 P4 指定的 TCP 端口例外。加载时检查 GetFlows 导出，避免将旧 DLL 当作新版使用。
+- P5 沿用新版连接跟踪的 PID 和规则 ID。P7 保留动态进程清单，新增和编辑均保留每条规则的回环设置。P8 在分流前只处理一次 DNS 应答，域名缓存继续供新版连接记录使用。
+- P10 的 UDP 启动检查迁至 pb_udp.c。IPv4 端口独占绑定、关联线程创建成功后才报告就绪，无须等待远端。停止时先等关联线程退出，再清理它使用的锁、事件和套接字。
+- Windows x64 实测通过 8 份补丁正向应用、反向检查、MSVC 构建和真实 DLL 测试。管理员运行 scripts/e2e-windows.ps1 -Outbound 所用的两套测试，覆盖端口占用回滚、指定 TCP 代理端口、同目标双 UDP 套接字、进程与目录及 IP 分流、IPv6 和 DNS 断线保护。测试节点在本机回环运行，未验证第三方驱动实际重注入、真实游戏和公网 NAT 类型。
 
 | 编号 | 文件 | 内容 | 状态 |
 |---|---|---|---|

@@ -89,7 +89,6 @@ type coreAdapter struct{ core *redirector.Core }
 func (a coreAdapter) Prepare() {
 	a.core.EnableLogs(true)
 	a.core.SetTrafficLoggingEnabled(false)
-	a.core.SetLocalhostViaProxy(false)
 }
 
 func (a coreAdapter) AddSOCKS5(host string, port uint16, user, password string, sendDomain bool) (uint32, error) {
@@ -99,15 +98,15 @@ func (a coreAdapter) AddSOCKS5(host string, port uint16, user, password string, 
 func (a coreAdapter) DeleteProxy(id uint32) bool { return a.core.DeleteProxyConfig(id) }
 
 func (a coreAdapter) AddProxyRule(processes, hosts string, proxyID uint32) (uint32, error) {
-	return a.core.AddRule(processes, hosts, "*", "*", redirector.ProtocolBoth, redirector.ActionProxy, proxyID)
+	return a.core.AddRule(processes, hosts, "*", "*", redirector.ProtocolBoth, redirector.ActionProxy, proxyID, false)
 }
 
 func (a coreAdapter) AddTCPRule(processes, hosts, ports string, proxyID uint32) (uint32, error) {
-	return a.core.AddRule(processes, hosts, ports, "*", redirector.ProtocolTCP, redirector.ActionProxy, proxyID)
+	return a.core.AddRule(processes, hosts, ports, "*", redirector.ProtocolTCP, redirector.ActionProxy, proxyID, false)
 }
 
 func (a coreAdapter) EditTCPRule(id uint32, processes, hosts, ports string, proxyID uint32) error {
-	return a.core.EditRule(id, processes, hosts, ports, "*", redirector.ProtocolTCP, redirector.ActionProxy, proxyID)
+	return a.core.EditRule(id, processes, hosts, ports, "*", redirector.ProtocolTCP, redirector.ActionProxy, proxyID, false)
 }
 
 func (a coreAdapter) EnableRule(id uint32) bool  { return a.core.EnableRule(id) }

@@ -1,66 +1,5 @@
---- a/ProxyBridge.c
-+++ b/ProxyBridge.c
-@@ -849,7 +849,8 @@
-                 UINT32 orig_dest_ip;
-                 UINT16 orig_dest_port;
- 
--                if (get_connection(dst_port, FALSE, &orig_dest_ip, &orig_dest_port))
-+                BOOL tracked = get_connection(dst_port, FALSE, &orig_dest_ip, &orig_dest_port);
-+                if (tracked)
-                     tcp_header->SrcPort = htons(orig_dest_port);
- 
-                 BYTE src_first = (ntohl(ip_header->SrcAddr) >> 24) & 0xFF;
-@@ -862,6 +863,14 @@
-                     ip_header->DstAddr = ip_header->SrcAddr;
-                     ip_header->SrcAddr = temp_addr;
-                     addr.Outbound = FALSE;
-+
-+                    // MSBOOST patch P5: hand-off counters
-+                    if (!tracked)
-+                        InterlockedIncrement(&g_handoff_relay_untracked);
-+                    if (tcp_header->Syn && tcp_header->Ack)
-+                        InterlockedIncrement(&g_handoff_relay_synack);
-+                    else if (tcp_header->Rst)
-+                        InterlockedIncrement(&g_handoff_relay_rst);
-                 }
- 
-                 if (tcp_header->Rst)
-@@ -893,6 +902,8 @@
-                     ip_header->DstAddr = ip_header->SrcAddr;
-                     ip_header->SrcAddr = temp_addr;
-                     addr.Outbound = FALSE;
-+
-+                    handoff_app_packet(packet, packet_len);  // MSBOOST patch P5
-                 }
- 
-             }
-@@ -1023,6 +1034,9 @@
-                     ip_header->DstAddr = ip_header->SrcAddr;
-                     ip_header->SrcAddr = temp_addr;
-                     addr.Outbound = FALSE;
-+
-+                    // MSBOOST patch P5: hand-off counters
-+                    InterlockedIncrement(tcp_header->Syn && !tcp_header->Ack ? &g_handoff_syn : &g_handoff_not_syn);
-                 }
-                 }
-             }
-@@ -1285,6 +1299,8 @@
-         return FALSE;
-     }
- 
-+    bridge_start();  // MSBOOST patch P5
-+
-     // Socket-layer events give the owner PID of each new connection without a table scan.
-     // Optional: if it cannot be opened the lookups fall back to the table.
-     sockmap_start();
-@@ -1451,6 +1467,7 @@
-     memset((void*)port_decided_bitmap, 0, sizeof(port_decided_bitmap));
-     memset((void*)port_direct_bitmap,  0, sizeof(port_direct_bitmap));
- 
-+    bridge_stop();  // MSBOOST patch P5
-     log_message("ProxyBridge stopped");
- 
-     return TRUE;
+diff --git a/pb_bridge.c b/pb_bridge.c
+new file mode 100644
 --- /dev/null
 +++ b/pb_bridge.c
 @@ -0,0 +1,265 @@
@@ -329,12 +268,13 @@
 +        inet_ntop(AF_INET6, orig_dest6, o, sizeof(o));
 +    relay_closed(tracked, p, port, o);
 +}
+diff --git a/pb_internal.h b/pb_internal.h
 --- a/pb_internal.h
 +++ b/pb_internal.h
-@@ -385,6 +385,17 @@
+@@ -412,6 +412,17 @@
  extern volatile LONG g_active_relays;
  extern volatile LONG g_handler_threads;   // per-connection handshake threads still running (Stop waits for them)
- 
+
 +// ---- pb_bridge.c (MSBOOST patch P5: impostor bridge and hand-off counters) ----
 +extern volatile LONG g_handoff_syn, g_handoff_not_syn;
 +extern volatile LONG g_handoff_relay_synack, g_handoff_relay_rst, g_handoff_relay_untracked;
@@ -349,18 +289,18 @@
  // ---- ProxyBridge.c ----
  DWORD WINAPI packet_processor(LPVOID arg);
  DWORD WINAPI cleanup_worker(LPVOID arg);
+diff --git a/pb_relay.c b/pb_relay.c
 --- a/pb_relay.c
 +++ b/pb_relay.c
-@@ -515,15 +515,21 @@
+@@ -122,15 +122,21 @@
                      conn_config->is_ipv6 = FALSE;
- 
+
                      UINT16 client_port = ntohs(client_addr.sin_port);
--                    if (get_connection_full(client_port, FALSE, &conn_config->orig_dest_ip, &conn_config->orig_dest_port, &conn_config->proxy_config_id) &&
+-                    if (get_connection_full_x(client_port, FALSE, &conn_config->orig_dest_ip, &conn_config->orig_dest_port, &conn_config->proxy_config_id, &conn_config->pid, &conn_config->rule_id, 0) &&
 -                        relay_peer_ok_v4(client_addr.sin_addr.s_addr, conn_config->orig_dest_ip))
--                    {
-+                    BOOL tracked = get_connection_full(client_port, FALSE, &conn_config->orig_dest_ip, &conn_config->orig_dest_port, &conn_config->proxy_config_id);
++                    BOOL tracked = get_connection_full_x(client_port, FALSE, &conn_config->orig_dest_ip, &conn_config->orig_dest_port, &conn_config->proxy_config_id, &conn_config->pid, &conn_config->rule_id, 0);
 +                    if (tracked && relay_peer_ok_v4(client_addr.sin_addr.s_addr, conn_config->orig_dest_ip))
-+                    {
+                     {
 +                        handoff_relay_accepted((client_addr.sin_addr.s_addr & 0xFF) == 127);  // MSBOOST patch P5
                          InterlockedIncrement(&g_handler_threads);
                          HANDLE conn_thread = CreateThread(NULL, 1, connection_handler, (LPVOID)conn_config, 0, NULL);
@@ -377,16 +317,15 @@
                  }
                  else { closesocket(client_sock); }
              }
-@@ -544,15 +550,20 @@
+@@ -151,15 +157,20 @@
                      conn_config->is_ipv6 = TRUE;
- 
+
                      UINT16 client_port = ntohs(client_addr6.sin6_port);
--                    if (get_connection_full_v6(client_port, FALSE, conn_config->orig_dest_ip6, &conn_config->orig_dest_port, &conn_config->proxy_config_id) &&
+-                    if (get_connection_full_v6_x(client_port, FALSE, conn_config->orig_dest_ip6, &conn_config->orig_dest_port, &conn_config->proxy_config_id, &conn_config->pid, &conn_config->rule_id, 0) &&
 -                        relay_peer_ok_v6(&client_addr6.sin6_addr, conn_config->orig_dest_ip6))
--                    {
-+                    BOOL tracked = get_connection_full_v6(client_port, FALSE, conn_config->orig_dest_ip6, &conn_config->orig_dest_port, &conn_config->proxy_config_id);
++                    BOOL tracked = get_connection_full_v6_x(client_port, FALSE, conn_config->orig_dest_ip6, &conn_config->orig_dest_port, &conn_config->proxy_config_id, &conn_config->pid, &conn_config->rule_id, 0);
 +                    if (tracked && relay_peer_ok_v6(&client_addr6.sin6_addr, conn_config->orig_dest_ip6))
-+                    {
+                     {
 +                        handoff_relay_accepted_v6(&client_addr6.sin6_addr);  // MSBOOST patch P5
                          InterlockedIncrement(&g_handler_threads);
                          HANDLE conn_thread = CreateThread(NULL, 1, connection_handler, (LPVOID)conn_config, 0, NULL);
@@ -402,3 +341,67 @@
                  }
                  else { closesocket(client_sock6); }
              }
+diff --git a/ProxyBridge.c b/ProxyBridge.c
+--- a/ProxyBridge.c
++++ b/ProxyBridge.c
+@@ -823,7 +823,8 @@
+                 UINT32 orig_dest_ip;
+                 UINT16 orig_dest_port;
+
+-                if (get_connection(dst_port, FALSE, &orig_dest_ip, &orig_dest_port))
++                BOOL tracked = get_connection(dst_port, FALSE, &orig_dest_ip, &orig_dest_port);
++                if (tracked)
+                     tcp_header->SrcPort = htons(orig_dest_port);
+
+                 BYTE src_first = (ntohl(ip_header->SrcAddr) >> 24) & 0xFF;
+@@ -836,6 +837,14 @@
+                     ip_header->DstAddr = ip_header->SrcAddr;
+                     ip_header->SrcAddr = temp_addr;
+                     addr.Outbound = FALSE;
++
++                    // MSBOOST patch P5: hand-off counters
++                    if (!tracked)
++                        InterlockedIncrement(&g_handoff_relay_untracked);
++                    if (tcp_header->Syn && tcp_header->Ack)
++                        InterlockedIncrement(&g_handoff_relay_synack);
++                    else if (tcp_header->Rst)
++                        InterlockedIncrement(&g_handoff_relay_rst);
+                 }
+
+                 if (tcp_header->Rst)
+@@ -867,6 +876,8 @@
+                     ip_header->DstAddr = ip_header->SrcAddr;
+                     ip_header->SrcAddr = temp_addr;
+                     addr.Outbound = FALSE;
++
++                    handoff_app_packet(packet, packet_len);  // MSBOOST patch P5
+                 }
+
+             }
+@@ -996,6 +1007,9 @@
+                     ip_header->DstAddr = ip_header->SrcAddr;
+                     ip_header->SrcAddr = temp_addr;
+                     addr.Outbound = FALSE;
++
++                    // MSBOOST patch P5: hand-off counters
++                    InterlockedIncrement(tcp_header->Syn && !tcp_header->Ack ? &g_handoff_syn : &g_handoff_not_syn);
+                 }
+                 }
+             }
+@@ -1322,6 +1336,8 @@
+         return FALSE;
+     }
+
++    bridge_start();  // MSBOOST patch P5
++
+     // Socket-layer events give the owner PID of each new connection without a table scan.
+     // Optional: if it cannot be opened the lookups fall back to the table.
+     sockmap_start();
+@@ -1483,6 +1499,7 @@
+     memset((void*)port_decided_bitmap, 0, sizeof(port_decided_bitmap));
+     memset((void*)port_direct_bitmap,  0, sizeof(port_direct_bitmap));
+
++    bridge_stop();  // MSBOOST patch P5
+     log_message("ProxyBridge stopped");
+
+     return TRUE;

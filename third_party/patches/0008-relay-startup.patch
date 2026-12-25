@@ -1,17 +1,199 @@
---- a/ProxyBridge.h
-+++ b/ProxyBridge.h
-@@ -67,6 +67,8 @@
- PROXYBRIDGE_API void ProxyBridge_SetTrafficLoggingEnabled(BOOL enable);
- PROXYBRIDGE_API void ProxyBridge_ClearConnectionLogs(void);  // Clear connection history from memory
- PROXYBRIDGE_API BOOL ProxyBridge_Start(void);
-+// GAMEBOOST P10: after a failed Start, zero means the failure was not a relay.
-+PROXYBRIDGE_API DWORD ProxyBridge_GetRelayStartError(UINT16 *port);
- PROXYBRIDGE_API BOOL ProxyBridge_Stop(void);
- #ifdef __cplusplus
+diff --git a/pb_relay.c b/pb_relay.c
+--- a/pb_relay.c
++++ b/pb_relay.c
+@@ -26,18 +26,17 @@
+     SOCKET listen_sock;
+     int on = 1;
+
+-    if (WSAStartup(MAKEWORD(2, 2), &wsa_data) != 0)
+-    {
+-        log_message("WSAStartup failed (%lu)", GetLastError());
+-        return 1;
+-    }
++    int startup = WSAStartup(MAKEWORD(2, 2), &wsa_data);
++    if (startup != 0)
++        return (DWORD)startup;
+
+     listen_sock = socket(AF_INET, SOCK_STREAM, 0);
+     if (listen_sock == INVALID_SOCKET)
+     {
+-        log_message("Socket creation failed (%d)", WSAGetLastError());
++        DWORD error = WSAGetLastError();
++        log_message("TCP socket creation failed (%lu)", error);
+         WSACleanup();
+-        return 1;
++        return error;
+     }
+
+     setsockopt(listen_sock, SOL_SOCKET, SO_REUSEADDR, (const char*)&on, sizeof(on));
+@@ -53,18 +52,20 @@
+
+     if (bind(listen_sock, (struct sockaddr *)&addr, sizeof(addr)) == SOCKET_ERROR)
+     {
+-        log_message("Bind failed (%d)", WSAGetLastError());
++        DWORD error = WSAGetLastError();
++        log_message("TCP bind failed (%lu)", error);
+         closesocket(listen_sock);
+         WSACleanup();
+-        return 1;
++        return error;
+     }
+
+     if (listen(listen_sock, SOMAXCONN) == SOCKET_ERROR)
+     {
+-        log_message("Listen failed (%d)", WSAGetLastError());
++        DWORD error = WSAGetLastError();
++        log_message("TCP listen failed (%lu)", error);
+         closesocket(listen_sock);
+         WSACleanup();
+-        return 1;
++        return error;
+     }
+
+     // IPv6 loopback listener for redirected IPv6 TCP
+@@ -93,6 +94,14 @@
+         }
+     }
+
++    if (!SetEvent((HANDLE)arg))  // IPv4 TCP bind and listen succeeded
++    {
++        DWORD error = GetLastError();
++        closesocket(listen_sock);
++        if (listen_sock6 != INVALID_SOCKET) closesocket(listen_sock6);
++        WSACleanup();
++        return error;
++    }
+     log_message("Local proxy listening on port %d", g_local_relay_port);
+
+     while (running)
+diff --git a/pb_udp.c b/pb_udp.c
+--- a/pb_udp.c
++++ b/pb_udp.c
+@@ -37,6 +37,7 @@
+ static UDP_PROXY g_up[MAX_PROXY_CONFIGS];
+ static CRITICAL_SECTION g_up_cs;     // g_up hand-over between the worker (fills empty slots) and the relay (takes, closes)
+ static HANDLE g_up_wake;
++static volatile LONG g_worker_stop;
+ static UDP_SESSION *g_sess[UDP_SESS_BUCKETS], *g_dead, *g_riders;   // relay thread only
+ static int g_own_n;                  // sessions with their own association
+ static BOOL g_dirty;
+@@ -174,10 +175,10 @@
+ static DWORD WINAPI assoc_worker(LPVOID arg)
+ {
+     (void)arg;
+-    while (running)
++    while (running && !g_worker_stop)
+     {
+         WaitForSingleObject(g_up_wake, 1000);
+-        for (int i = 0; i < g_proxy_config_count && running; i++)
++        for (int i = 0; i < g_proxy_config_count && running && !g_worker_stop; i++)
+         {
+             PROXY_CONFIG c = g_proxy_configs[i];   // a copy: the API thread may edit or delete it meanwhile
+             if (c.type != PROXY_TYPE_SOCKS5 || !is_proxy_config_used_for_udp(c.config_id)) continue;
+@@ -193,7 +194,7 @@
+             BOOL sh = go && p->shared.udp == INVALID_SOCKET, sp = go && p->spare.udp == INVALID_SOCKET;
+             LeaveCriticalSection(&g_up_cs);
+             if (sh) worker_fill(&c, FALSE);
+-            if (sp) worker_fill(&c, TRUE);
++            if (sp && running && !g_worker_stop) worker_fill(&c, TRUE);
+         }
+     }
+     return 0;
+@@ -386,7 +387,9 @@
+     if (s == INVALID_SOCKET) return s;
+     int on = 1; u_long nb = 1;
+     if (family == AF_INET6) setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&on, sizeof(on));
+-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&on, sizeof(on));
++    // A second UDP listener must not silently share the relay's datagrams.
++    if (setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&on, sizeof(on)) == SOCKET_ERROR)
++        goto failed;
+     configure_udp_socket(s, 262144, 0);
+     ioctlsocket(s, FIONBIO, &nb);
+     // any address: WinDivert swaps the addresses of redirected datagrams, so they arrive at the machine's real address
+@@ -395,27 +398,46 @@
+     a6.sin6_family = AF_INET6; a6.sin6_port = htons(LOCAL_UDP_RELAY_PORT);
+     if (bind(s, family == AF_INET ? (struct sockaddr *)&a4 : (struct sockaddr *)&a6,
+              family == AF_INET ? sizeof(a4) : sizeof(a6)) == SOCKET_ERROR)
+-    {
++        goto failed;
++    return s;
++
++failed:
++    {
++        int error = WSAGetLastError();
+         closesocket(s);
++        WSASetLastError(error);
+         return INVALID_SOCKET;
+     }
+-    return s;
  }
+
+ DWORD WINAPI udp_relay_server(LPVOID arg)
+ {
+-    (void)arg;
+     static UINT8 buf[MAXBUF];
+     WSADATA wsa;
+-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 1;
++    DWORD error = WSAStartup(MAKEWORD(2, 2), &wsa);
++    if (error) return error;
+     udp_relay_socket = relay_socket(AF_INET);
+-    if (udp_relay_socket == INVALID_SOCKET) { WSACleanup(); return 1; }
++    if (udp_relay_socket == INVALID_SOCKET)
++    {
++        error = WSAGetLastError();
++        WSACleanup();
++        return error;
++    }
+     udp_relay_socket6 = relay_socket(AF_INET6);
++    if (udp_relay_socket6 == INVALID_SOCKET)
++        log_message("IPv6 UDP relay unavailable (%d)", WSAGetLastError());
+
+     InitializeCriticalSection(&g_up_cs);
+     g_up_wake = CreateEventW(NULL, FALSE, TRUE, NULL);
+     for (int i = 0; i < MAX_PROXY_CONFIGS; i++) { g_up[i].id = 0; g_up[i].shared.udp = g_up[i].shared.ctrl = g_up[i].spare.udp = g_up[i].spare.ctrl = INVALID_SOCKET; }
+-    HANDLE worker = CreateThread(NULL, 0, assoc_worker, NULL, 0, NULL);
++    InterlockedExchange(&g_worker_stop, 0);
++    HANDLE worker = g_up_wake ? CreateThread(NULL, 0, assoc_worker, NULL, 0, NULL) : NULL;
++    // Report local readiness only. Remote SOCKS5 associations are asynchronous.
++    if (!worker || !SetEvent((HANDLE)arg))
++    {
++        error = GetLastError();
++        goto shutdown;
++    }
+     log_message("UDP relay listening on port %d", LOCAL_UDP_RELAY_PORT);
+
+     // Datagrams that arrive before the first associations exist wait in the socket buffer instead of being dropped:
+@@ -495,15 +517,21 @@
+         }
+     }
+
+-    SetEvent(g_up_wake);
+-    if (worker) { WaitForSingleObject(worker, 8000); CloseHandle(worker); }   // its calls are bounded (~5 s)
++shutdown:
++    if (worker)
++    {
++        InterlockedExchange(&g_worker_stop, 1);
++        SetEvent(g_up_wake);
++        WaitForSingleObject(worker, INFINITE);  // do not free the association table while in use
++        CloseHandle(worker);
++    }
+     for (int b = 0; b < UDP_SESS_BUCKETS; b++) while (g_sess[b]) sess_close(g_sess[b]);
+     while (g_dead) { UDP_SESSION *d = g_dead; g_dead = d->next; free(d); }
+     for (int i = 0; i < MAX_PROXY_CONFIGS; i++) { assoc_close(&g_up[i].shared); assoc_close(&g_up[i].spare); g_up[i].id = 0; }
+     DeleteCriticalSection(&g_up_cs);
+-    CloseHandle(g_up_wake);
++    if (g_up_wake) CloseHandle(g_up_wake);
+     closesocket(udp_relay_socket); udp_relay_socket = INVALID_SOCKET;
+     if (udp_relay_socket6 != INVALID_SOCKET) { closesocket(udp_relay_socket6); udp_relay_socket6 = INVALID_SOCKET; }
+     WSACleanup();
+-    return 0;
+-}
++    return error;
++}
+diff --git a/ProxyBridge.c b/ProxyBridge.c
 --- a/ProxyBridge.c
 +++ b/ProxyBridge.c
-@@ -1450,11 +1450,57 @@
+@@ -1487,11 +1487,57 @@
      return TRUE;
  }
 
@@ -69,7 +251,7 @@
      if (running)
          return FALSE;
 
-@@ -1468,42 +1514,20 @@
+@@ -1505,42 +1551,20 @@
      running = TRUE;
 
      relay_pool_start();   // optional: connections fall back to blocking relay threads without it
@@ -118,7 +300,7 @@
 
      // "not impostor" ensures WinDivert never re-captures packets it already injected.
      // Without this, each WinDivertSend re-enters the capture queue, creating
-@@ -1553,10 +1577,7 @@
+@@ -1590,10 +1614,7 @@
                  log_message("Failed to open WinDivert (%lu): Ensure ProxyBridge is installed correctly and running as Administrator.", wd_err);
                  break;
          }
@@ -130,7 +312,7 @@
          return FALSE;
      }
 
-@@ -1586,22 +1607,8 @@
+@@ -1623,22 +1644,8 @@
          packet_thread[i] = CreateThread(NULL, 0, packet_processor, NULL, 0, NULL);
          if (packet_thread[i] == NULL)
          {
@@ -155,126 +337,24 @@
              return FALSE;
          }
      }
---- a/pb_relay.c
-+++ b/pb_relay.c
-@@ -10,14 +10,17 @@
-     unsigned char send_buf[MAXBUF];
-     int recv_len, from_len = 0;
+@@ -1720,7 +1727,7 @@
 
--    if (WSAStartup(MAKEWORD(2, 2), &wsa_data) != 0)
--        return 1;
-+    int startup = WSAStartup(MAKEWORD(2, 2), &wsa_data);
-+    if (startup != 0)
-+        return (DWORD)startup;
-
-     udp_relay_socket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-     if (udp_relay_socket == INVALID_SOCKET)
+     if (udp_relay_thread != NULL)
      {
-+        DWORD error = WSAGetLastError();
-+        log_message("UDP socket creation failed (%lu)", error);
-         WSACleanup();
--        return 1;
-+        return error;
+-        WaitForSingleObject(udp_relay_thread, 8000);  // generous: a thread outliving Stop would run code from an unloaded DLL
++        WaitForSingleObject(udp_relay_thread, INFINITE);  // joins the SOCKS5 association worker
+         CloseHandle(udp_relay_thread);
+         udp_relay_thread = NULL;
      }
-
-     int on = 1;
-@@ -32,10 +35,12 @@
-
-     if (bind(udp_relay_socket, (struct sockaddr *)&local_addr, sizeof(local_addr)) == SOCKET_ERROR)
-     {
-+        DWORD error = WSAGetLastError();
-+        log_message("UDP bind failed (%lu)", error);
-         closesocket(udp_relay_socket);
-         udp_relay_socket = INVALID_SOCKET;
-         WSACleanup();
--        return 1;
-+        return error;
-     }
-
-     // IPv6 UDP relay socket on ::1:34011
-@@ -53,9 +58,20 @@
-         a6.sin6_port = htons(LOCAL_UDP_RELAY_PORT);
-         if (bind(udp_relay_socket6, (struct sockaddr*)&a6, sizeof(a6)) == SOCKET_ERROR)
-         {
-+            log_message("IPv6 UDP bind failed (%d)", WSAGetLastError());
-             closesocket(udp_relay_socket6);
-             udp_relay_socket6 = INVALID_SOCKET;
-         }
-+    }
-+
-+    if (!SetEvent((HANDLE)arg))  // IPv4 UDP bind succeeded
-+    {
-+        DWORD error = GetLastError();
-+        closesocket(udp_relay_socket);
-+        udp_relay_socket = INVALID_SOCKET;
-+        if (udp_relay_socket6 != INVALID_SOCKET) { closesocket(udp_relay_socket6); udp_relay_socket6 = INVALID_SOCKET; }
-+        WSACleanup();
-+        return error;
-     }
-
-     // Try initial UDP ASSOCIATE only for SOCKS5 configs that an enabled rule actually uses.
-@@ -419,18 +435,17 @@
-     SOCKET listen_sock;
-     int on = 1;
-
--    if (WSAStartup(MAKEWORD(2, 2), &wsa_data) != 0)
--    {
--        log_message("WSAStartup failed (%lu)", GetLastError());
--        return 1;
--    }
-+    int startup = WSAStartup(MAKEWORD(2, 2), &wsa_data);
-+    if (startup != 0)
-+        return (DWORD)startup;
-
-     listen_sock = socket(AF_INET, SOCK_STREAM, 0);
-     if (listen_sock == INVALID_SOCKET)
-     {
--        log_message("Socket creation failed (%d)", WSAGetLastError());
-+        DWORD error = WSAGetLastError();
-+        log_message("TCP socket creation failed (%lu)", error);
-         WSACleanup();
--        return 1;
-+        return error;
-     }
-
-     setsockopt(listen_sock, SOL_SOCKET, SO_REUSEADDR, (const char*)&on, sizeof(on));
-@@ -446,18 +461,20 @@
-
-     if (bind(listen_sock, (struct sockaddr *)&addr, sizeof(addr)) == SOCKET_ERROR)
-     {
--        log_message("Bind failed (%d)", WSAGetLastError());
-+        DWORD error = WSAGetLastError();
-+        log_message("TCP bind failed (%lu)", error);
-         closesocket(listen_sock);
-         WSACleanup();
--        return 1;
-+        return error;
-     }
-
-     if (listen(listen_sock, SOMAXCONN) == SOCKET_ERROR)
-     {
--        log_message("Listen failed (%d)", WSAGetLastError());
-+        DWORD error = WSAGetLastError();
-+        log_message("TCP listen failed (%lu)", error);
-         closesocket(listen_sock);
-         WSACleanup();
--        return 1;
-+        return error;
-     }
-
-     // IPv6 loopback listener for redirected IPv6 TCP
-@@ -486,6 +503,14 @@
-         }
-     }
-
-+    if (!SetEvent((HANDLE)arg))  // IPv4 TCP bind and listen succeeded
-+    {
-+        DWORD error = GetLastError();
-+        closesocket(listen_sock);
-+        if (listen_sock6 != INVALID_SOCKET) closesocket(listen_sock6);
-+        WSACleanup();
-+        return error;
-+    }
-     log_message("Local proxy listening on port %d", g_local_relay_port);
-
-     while (running)
+diff --git a/ProxyBridge.h b/ProxyBridge.h
+--- a/ProxyBridge.h
++++ b/ProxyBridge.h
+@@ -95,6 +95,8 @@
+ PROXYBRIDGE_API void ProxyBridge_SetTrafficLoggingEnabled(BOOL enable);
+ PROXYBRIDGE_API void ProxyBridge_ClearConnectionLogs(void);  // Clear connection history from memory
+ PROXYBRIDGE_API BOOL ProxyBridge_Start(void);
++// GAMEBOOST P10: after a failed Start, zero means the failure was not a relay.
++PROXYBRIDGE_API DWORD ProxyBridge_GetRelayStartError(UINT16 *port);
+ PROXYBRIDGE_API BOOL ProxyBridge_Stop(void);
+ #ifdef __cplusplus
+ }

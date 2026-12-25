@@ -1,9 +1,10 @@
+diff --git a/ProxyBridge.c b/ProxyBridge.c
 --- a/ProxyBridge.c
 +++ b/ProxyBridge.c
-@@ -72,6 +72,17 @@ volatile LONG port_direct_bitmap[2048]  = {0};  // 8 KB
- 
+@@ -71,6 +71,17 @@
+ volatile LONG port_direct_bitmap[2048]  = {0};  // 8 KB
+
  UINT16 g_local_relay_port = LOCAL_PROXY_PORT;
- BOOL g_localhost_via_proxy = FALSE;  // default disabled for security - most proxy server block localhost for ssrf and also many app might not work if localhost trafic goes to remote server if proxy server is on diffrent machine
 +
 +// MSBOOST patch P4: loopback TCP ports that rules may still proxy while
 +// localhost routing is direct. The launcher lists the ports of the Windows
@@ -17,8 +18,8 @@
 +}
  LogCallback g_log_callback = NULL;
  ConnectionCallback g_connection_callback = NULL;
- 
-@@ -473,7 +484,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
+
+@@ -460,7 +471,7 @@
                      static const UINT8 v4mapped_pfx[12] = {0,0,0,0, 0,0,0,0, 0,0,0xff,0xff};
                      BOOL is_lb6 = (memcmp(dst6, loopback6, 16) == 0);
                      BOOL is_v4mapped_lb = (!is_lb6 && memcmp(dst6, v4mapped_pfx, 12) == 0 && dst6[12] == 127);
@@ -26,21 +27,23 @@
 +                    if ((is_lb6 || is_v4mapped_lb) && !is_localhost_proxy_port(dp))
                          action6 = RULE_ACTION_DIRECT;
                  }
- 
-@@ -915,7 +926,8 @@ DWORD WINAPI packet_processor(LPVOID arg)
+
+@@ -889,7 +900,8 @@
                  action = check_process_rule(src_ip, src_port, orig_dest_ip, orig_dest_port, FALSE, &pid, &proxy_config_id);
- 
+
                  BYTE orig_dest_first_octet = (orig_dest_ip >> 0) & 0xFF;
--                if (action == RULE_ACTION_PROXY && !g_localhost_via_proxy && orig_dest_first_octet == 127)
-+                if (action == RULE_ACTION_PROXY && !g_localhost_via_proxy && orig_dest_first_octet == 127 &&
+-                if (action == RULE_ACTION_PROXY && !g_tl_rule_localhost && orig_dest_first_octet == 127)
++                if (action == RULE_ACTION_PROXY && !g_tl_rule_localhost && orig_dest_first_octet == 127 &&
 +                    !is_localhost_proxy_port(orig_dest_port))
                      action = RULE_ACTION_DIRECT;
- 
+
                  // Override PROXY to DIRECT for criticl ips
-@@ -1036,6 +1048,15 @@ DWORD WINAPI packet_processor(LPVOID arg)
+@@ -1007,6 +1019,15 @@
+     }
+
      return 0;
- }
- 
++}
++
 +PROXYBRIDGE_API void ProxyBridge_SetLocalhostProxyPorts(const UINT16 *ports, UINT32 count)
 +{
 +    for (int i = 0; i < 2048; i++)
@@ -48,17 +51,16 @@
 +    for (UINT32 i = 0; ports != NULL && i < count; i++)
 +        InterlockedOr(&g_localhost_proxy_ports[ports[i] >> 5], (LONG)(1UL << (ports[i] & 31)));
 +    log_message("Localhost proxy ports: %u set", count);
-+}
-+
- PROXYBRIDGE_API void ProxyBridge_SetLocalhostViaProxy(BOOL enable)
- {
-     g_localhost_via_proxy = enable;
+ }
+
+ // Main on/off switch. FALSE pauses ProxyBridge without stopping the capture driver: every NEW connection is
+diff --git a/ProxyBridge.h b/ProxyBridge.h
 --- a/ProxyBridge.h
 +++ b/ProxyBridge.h
-@@ -60,6 +60,8 @@ PROXYBRIDGE_API BOOL ProxyBridge_EditRule(UINT32 rule_id, const char* process_na
- PROXYBRIDGE_API BOOL ProxyBridge_MoveRuleToPosition(UINT32 rule_id, UINT32 new_position);  // Move rule to specific position (1=first, 2=second, etc)
- PROXYBRIDGE_API UINT32 ProxyBridge_GetRulePosition(UINT32 rule_id);  // Get current position of rule in list (1-based)
- PROXYBRIDGE_API void ProxyBridge_SetLocalhostViaProxy(BOOL enable);
+@@ -88,6 +88,8 @@
+ PROXYBRIDGE_API UINT32 ProxyBridge_GetFlows(PB_FLOW* out, UINT32 max);
+ PROXYBRIDGE_API void ProxyBridge_SetLogEveryConnection(BOOL enable);   // FALSE (default): Connections log skips repeats; TRUE: every new connection
+ PROXYBRIDGE_API void ProxyBridge_SetEnabled(BOOL enable);   // main switch: FALSE pauses all rules for new connections (default TRUE)
 +// MSBOOST patch P4: loopback TCP ports that rules may proxy while localhost routing is direct.
 +PROXYBRIDGE_API void ProxyBridge_SetLocalhostProxyPorts(const UINT16 *ports, UINT32 count);
  PROXYBRIDGE_API void ProxyBridge_SetLogCallback(LogCallback callback);

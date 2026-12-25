@@ -139,6 +139,22 @@ func TestWindowsDNSE2E(t *testing.T) {
 	}
 	defer redirector.StopService(redirector.WinDivertService, 3*time.Second)
 
+	// Match the app's startup order. On a public network Windows otherwise
+	// blocks inbound TCP on the DNS listener before the core has started.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := redirector.FirewallRuleNames(exe)[0]
+	defer func() {
+		if _, err := winsys.DeleteFirewallRule(exe, name); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := winsys.EnsureFirewallRule(exe, name, nil); err != nil {
+		t.Fatal(err)
+	}
+
 	// Four real sockets on loopback exercise the Windows network stack
 	// without sending a DNS query off the test machine.
 	var direct, protected atomic.Int32
@@ -202,7 +218,7 @@ func TestWindowsDNSE2E(t *testing.T) {
 	if encrypted.Load() != 2 {
 		t.Fatalf("加密 DNS 中继命中 %d 次，预期 2 次", encrypted.Load())
 	}
-	t.Run("loopback-domain", testLoopbackDomain)
+	t.Run("loopback-domain", func(t *testing.T) { testLoopbackDomain(t, exe) })
 	offline.Store(true)
 	checkDNS(t, "udp4", "127.0.0.1:53", "offline.test.", dnsmessage.RCodeServerFailure)
 	checkDNS(t, "tcp6", "[::1]:53", "offline.test.", dnsmessage.RCodeServerFailure)
@@ -221,16 +237,7 @@ func TestWindowsDNSE2E(t *testing.T) {
 	t.Log("关闭防护后原 DNS 路径恢复")
 }
 
-func testLoopbackDomain(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		for _, name := range redirector.FirewallRuleNames(exe) {
-			_, _ = winsys.DeleteFirewallRule(exe, name)
-		}
-	}()
+func testLoopbackDomain(t *testing.T, exe string) {
 	core, err := redirector.Load(filepath.Join(filepath.Dir(divertDLL(t)), "ProxyBridgeCore.dll"))
 	if err != nil {
 		t.Fatal(err)
@@ -259,7 +266,7 @@ func testLoopbackDomain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rule, err = core.AddRule("*", "192.0.2.19", "54680", "*", redirector.ProtocolTCP, redirector.ActionProxy, id)
+	rule, err = core.AddRule("*", "192.0.2.19", "54680", "*", redirector.ProtocolTCP, redirector.ActionProxy, id, false)
 	if err != nil {
 		t.Fatal(err)
 	}

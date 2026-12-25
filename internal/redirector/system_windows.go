@@ -227,7 +227,7 @@ const (
 
 // FirewallRuleNames lists the rule names the core may have added for the
 // executable at exePath, patched build first. The suffix is the FNV-1a hash
-// of the ASCII-lower-cased UTF-16 path (fw_ensure_rule in ProxyBridge.c).
+// of the ASCII-lower-cased UTF-16 path (fw_ensure_active_rule in ProxyBridge.c).
 func FirewallRuleNames(exePath string) []string {
 	h := uint32(2166136261)
 	for _, c := range utf16.Encode([]rune(exePath)) {

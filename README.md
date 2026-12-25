@@ -39,18 +39,18 @@ GAMEBOOST 是基于 [node_launcher](https://github.com/mozziexwz/node_launcher) 
 
 ## 构建
 
-需要 Go 1.27.1、Node.js 24、Wails CLI v2.16.0 和包含 C++ 桌面开发组件的 Visual Studio 2022 Build Tools。
+需要 Go 1.27.5、Node.js 24、Wails CLI v2.17.4 和包含 C++ 桌面开发组件的 Visual Studio 2022 Build Tools。
 
 ```powershell
 git submodule update --init
 .\scripts\fetch-windivert.ps1
 .\scripts\build-core.ps1
-go install github.com/wailsapp/wails/v2/cmd/wails@v2.16.0
+go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.4
 go test ./...
 wails build -clean -m -platform windows/amd64 -tags bundle
 ```
 
-便携版输出到 `build/bin/GAMEBOOST.exe`，内置 ProxyBridge 4.1.0 和 WinDivert 2.2.2-A。仓库包含上游的开发记录和用于测试的 `cmd/msboostctl`。
+便携版输出到 `build/bin/GAMEBOOST.exe`，内置 ProxyBridge 4.4.0 和 WinDivert 2.2.2-A。仓库包含上游的开发记录和用于测试的 `cmd/msboostctl`。
 
 在管理员 PowerShell 中运行 `./scripts/e2e-windows.ps1 -Outbound`，使用本机测试节点验证 WinDivert 分流和 DNS。验收日志写入 `.cache/e2e/windows-e2e-outbound.log`。
 

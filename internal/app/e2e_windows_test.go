@@ -3,6 +3,7 @@
 package app
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -16,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,13 +33,15 @@ import (
 	"github.com/mozziexwz/gameboost/internal/probe"
 	"github.com/mozziexwz/gameboost/internal/redirector"
 	"github.com/mozziexwz/gameboost/internal/store"
+	"github.com/mozziexwz/gameboost/internal/sysproxy"
 	"github.com/mozziexwz/gameboost/internal/winsys"
 )
 
 const (
-	e2eHit  = "127.0.0.219:54681"
-	e2eMiss = "127.0.1.219:54681"
-	e2eIPv6 = "[::1]:54681"
+	e2eOtherPort = "127.0.0.219:54682"
+	e2eHit       = "127.0.0.219:54681"
+	e2eMiss      = "127.0.1.219:54681"
+	e2eIPv6      = "[::1]:54681"
 
 	// A destination ending in .255 outside the local subnet must still be proxied.
 	e2eOutboundIP = "192.0.2.255"
@@ -85,14 +89,9 @@ func TestWindowsRoutingE2E(t *testing.T) {
 	log, _ := logx.New("", 0)
 	ctl := NewWindows(layout, log, core, nil)
 	ctl.deps.Environment = nil
-	ctl.deps.SystemProxies = nil
-	load := ctl.deps.LoadRedirector
-	ctl.deps.LoadRedirector = func() (Redirector, error) {
-		r, err := load()
-		if err != nil {
-			return nil, err
-		}
-		return loopbackTestRedirector{r.(coreAdapter)}, nil
+	// Supply an isolated proxy endpoint without changing the user's Windows settings.
+	ctl.deps.SystemProxies = func() []sysproxy.Endpoint {
+		return []sysproxy.Endpoint{{IP: net.ParseIP("127.0.0.219"), Port: 54681}}
 	}
 	defer func() {
 		if t.Failed() {
@@ -123,6 +122,48 @@ func TestWindowsRoutingE2E(t *testing.T) {
 	if err := ctl.SetTargets([]string{"127.0.0.0/24", e2eOutboundIP, "::1"}); err != nil {
 		t.Fatal(err)
 	}
+	if err := ctl.SetMode(store.ModeProcess); err != nil {
+		t.Fatal(err)
+	}
+	for _, port := range []string{"34010", "34011"} {
+		t.Run("busy-"+port, func(t *testing.T) {
+			var socket io.Closer
+			var err error
+			if port == "34010" {
+				socket, err = net.Listen("tcp4", "127.0.0.1:"+port)
+			} else {
+				socket, err = net.ListenPacket("udp4", "127.0.0.1:"+port)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer socket.Close()
+			_, err = ctl.Start()
+			if err == nil || !strings.Contains(err.Error(), port) || ctl.Status().State != StateIdle {
+				t.Fatalf("expected idle after port %s conflict, got %v", port, err)
+			}
+			if port == "34011" && !strings.Contains(err.Error(), "10013") && !strings.Contains(err.Error(), "10048") {
+				t.Fatalf("missing Winsock bind error: %v", err)
+			}
+			if busy := redirector.RelayPortConflicts(); port == "34011" && len(busy) != 0 {
+				t.Fatalf("TCP listener left after UDP rollback: %v", busy)
+			}
+		})
+	}
+	// Exercise the normal per-rule FALSE and the narrow TCP port exception.
+	if _, err := ctl.Start(); err != nil {
+		t.Fatal(err)
+	}
+	runChild(t, selected, "connect", e2eHit, true)
+	runChild(t, selected, "udp4", e2eHit, false)
+	runChild(t, selected, "tcp4", e2eOtherPort, false)
+	if err := ctl.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	t.Log("TCP proxy takeover and loopback exclusions passed")
+	// Only the remaining echo tests opt in to loopback routing.
+	ctl.deps.SystemProxies = nil
+	ctl.red = loopbackTestRedirector{ctl.red.(coreAdapter)}
 	for _, mode := range []store.RouteMode{store.ModeProcess, store.ModeIP} {
 		if err := ctl.SetMode(mode); err != nil {
 			t.Fatal(err)
@@ -218,9 +259,8 @@ func TestWindowsRoutingE2E(t *testing.T) {
 
 type loopbackTestRedirector struct{ coreAdapter }
 
-func (r loopbackTestRedirector) Prepare() {
-	r.coreAdapter.Prepare()
-	r.core.SetLocalhostViaProxy(true)
+func (r loopbackTestRedirector) AddProxyRule(processes, hosts string, proxyID uint32) (uint32, error) {
+	return r.core.AddRule(processes, hosts, "*", "*", redirector.ProtocolBoth, redirector.ActionProxy, proxyID, true)
 }
 
 type peerListener struct{ net.Listener }
@@ -389,7 +429,7 @@ func serveE2EPeer(conn net.Conn, req *model.Request) {
 	bind := model.AddrSpec{IP: net.IPv4(127, 0, 0, 1), Port: 54681}
 	switch req.Command {
 	case constant.Socks5ConnectCmd:
-		if addr := req.DstAddr.String(); addr != e2eHit && addr != e2eOutbound && addr != e2eIPv6 {
+		if addr := req.DstAddr.String(); addr != e2eHit && addr != e2eOtherPort && addr != e2eOutbound && addr != e2eIPv6 {
 			model.WriteSocks5Response(conn, constant.Socks5ReplyNotAllowedByRuleSet, bind)
 			return
 		}
@@ -432,6 +472,10 @@ func TestE2EClient(t *testing.T) {
 	}
 	want := os.Getenv("GAMEBOOST_E2E_ECHO") == "true"
 	dest := os.Getenv("GAMEBOOST_E2E_DEST")
+	connect := network == "connect"
+	if connect {
+		network = "tcp4"
+	}
 	conn, err := net.DialTimeout(network, dest, 2500*time.Millisecond)
 	if err != nil {
 		if want {
@@ -440,7 +484,20 @@ func TestE2EClient(t *testing.T) {
 		return
 	}
 	defer conn.Close()
+	if network == "udp4" && want {
+		checkUDPSocketPair(t, conn, dest)
+		return
+	}
 	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	if connect {
+		if _, err := io.WriteString(conn, "CONNECT "+e2eOutbound+" HTTP/1.1\r\nHost: "+e2eOutbound+"\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: "CONNECT"})
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("proxy CONNECT: %v, %v", resp, err)
+		}
+	}
 	data := bytes.Repeat([]byte("gameboost-e2e "), 53)
 	_, err = conn.Write(data)
 	result := make([]byte, len(data))
@@ -450,5 +507,33 @@ func TestE2EClient(t *testing.T) {
 	echo := err == nil && bytes.Equal(result, data)
 	if echo != want {
 		t.Fatalf("echo=%v, want %v, error %v", echo, want, err)
+	}
+}
+
+// Two game sockets can use the same server. Send both messages before reading
+// either reply so matching replies only by remote address cannot pass.
+func checkUDPSocketPair(t *testing.T, first net.Conn, dest string) {
+	t.Helper()
+	second, err := net.DialTimeout("udp4", dest, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	pair := []net.Conn{first, second}
+	for round := byte(0); round < 4; round++ {
+		var sent [2][]byte
+		for i, c := range pair {
+			sent[i] = bytes.Repeat([]byte{round, byte(i)}, 371)
+			_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+			if _, err := c.Write(sent[i]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i, c := range pair {
+			var buf [1024]byte
+			if n, err := c.Read(buf[:]); err != nil || !bytes.Equal(sent[i], buf[:n]) {
+				t.Fatalf("UDP socket %d round %d: got %d bytes, error %v", i, round, n, err)
+			}
+		}
 	}
 }

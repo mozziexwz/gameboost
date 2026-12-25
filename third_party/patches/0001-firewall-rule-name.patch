@@ -1,16 +1,17 @@
+diff --git a/ProxyBridge.c b/ProxyBridge.c
 --- a/ProxyBridge.c
 +++ b/ProxyBridge.c
-@@ -1131,7 +1131,7 @@
+@@ -1168,7 +1168,7 @@
      unsigned h = 2166136261u;
      for (const wchar_t *p = exe; *p; p++) { wchar_t c = *p; if (c >= L'A' && c <= L'Z') c += 32; h = (h ^ (unsigned)c) * 16777619u; }
      wchar_t name[96];
 -    _snwprintf_s(name, 96, _TRUNCATE, L"ProxyBridge relay %08x", h);
 +    _snwprintf_s(name, 96, _TRUNCATE, L"MSBOOST relay %08x", h);
- 
+
      wchar_t args[1300];
      _snwprintf_s(args, 1300, _TRUNCATE, L"show rule name=\"%s\"", name);
-@@ -1139,7 +1139,7 @@
- 
+@@ -1176,7 +1176,7 @@
+
      _snwprintf_s(args, 1300, _TRUNCATE,
          L"add rule name=\"%s\" dir=in action=allow program=\"%s\" enable=yes profile=any "
 -        L"description=\"Lets ProxyBridge's local relay receive redirected connections on every network profile (VPN adapters are Public).\"",

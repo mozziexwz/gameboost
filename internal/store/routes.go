@@ -122,7 +122,7 @@ func ipRule(value string) (display, pattern string, err error) {
 	if addr.Is6() {
 		return prefix.String(), prefix.String(), nil
 	}
-	// ProxyBridge 4.1.0 for Windows accepts IPv4 ranges but only IPv6 CIDR.
+	// Keep emitting IPv4 ranges and IPv6 CIDR for existing saved rules.
 	first := addr.As4()
 	last := binary.BigEndian.Uint32(first[:]) | (uint32(1)<<(32-prefix.Bits()) - 1)
 	var end [4]byte

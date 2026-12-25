@@ -1,6 +1,6 @@
 //go:build windows
 
-// Package redirector drives ProxyBridgeCore.dll (ProxyBridge v4.1.0), which
+// Package redirector drives ProxyBridgeCore.dll (ProxyBridge v4.4.0), which
 // uses WinDivert to hand the traffic of selected processes to a SOCKS5 proxy.
 // The DLL is called directly through its C API; no cgo is involved.
 package redirector
@@ -43,9 +43,10 @@ const (
 	ProtocolBoth Protocol = 2
 )
 
+// GetFlows distinguishes the 4.4 ABI from older DLLs with shorter rule signatures.
 var exportNames = []string{
 	"AddProxyConfig", "DeleteProxyConfig", "AddRule", "DeleteRule", "EditRule",
-	"EnableRule", "DisableRule", "SetLocalhostViaProxy", "SetLogCallback",
+	"EnableRule", "DisableRule", "GetFlows", "SetLogCallback",
 	"SetConnectionCallback", "SetTrafficLoggingEnabled", "Start", "Stop",
 }
 
@@ -78,6 +79,7 @@ func Load(path string) (*Core, error) {
 	for _, name := range exportNames {
 		addr, err := windows.GetProcAddress(module, "ProxyBridge_"+name)
 		if err != nil {
+			windows.FreeLibrary(module)
 			return nil, fmt.Errorf("%s 缺少导出函数 ProxyBridge_%s", abs, name)
 		}
 		c.procs[name] = addr
@@ -143,7 +145,7 @@ func (c *Core) DeleteProxyConfig(id uint32) bool {
 
 // AddRule adds a rule. processes is a semicolon-separated list matched
 // case-insensitively with wildcards; hosts, ports and domains use "*" for all.
-func (c *Core) AddRule(processes, hosts, ports, domains string, protocol Protocol, action Action, proxyID uint32) (uint32, error) {
+func (c *Core) AddRule(processes, hosts, ports, domains string, protocol Protocol, action Action, proxyID uint32, localhostViaProxy bool) (uint32, error) {
 	args := make([]*byte, 4)
 	for i, s := range []string{processes, hosts, ports, domains} {
 		p, err := cString(s)
@@ -153,7 +155,7 @@ func (c *Core) AddRule(processes, hosts, ports, domains string, protocol Protoco
 		args[i] = p
 	}
 	id := uint32(c.call("AddRule", ptr(args[0]), ptr(args[1]), ptr(args[2]), ptr(args[3]),
-		uintptr(protocol), uintptr(action), uintptr(proxyID)))
+		uintptr(protocol), uintptr(action), uintptr(proxyID), boolArg(localhostViaProxy)))
 	runtime.KeepAlive(args)
 	if id == 0 {
 		return 0, errors.New("分流核心拒绝了分流规则")
@@ -168,7 +170,7 @@ func (c *Core) DeleteRule(id uint32) bool {
 
 // EditRule replaces a rule's fields in place, keeping its position in the
 // evaluation order.
-func (c *Core) EditRule(id uint32, processes, hosts, ports, domains string, protocol Protocol, action Action, proxyID uint32) error {
+func (c *Core) EditRule(id uint32, processes, hosts, ports, domains string, protocol Protocol, action Action, proxyID uint32, localhostViaProxy bool) error {
 	args := make([]*byte, 4)
 	for i, s := range []string{processes, hosts, ports, domains} {
 		p, err := cString(s)
@@ -178,7 +180,7 @@ func (c *Core) EditRule(id uint32, processes, hosts, ports, domains string, prot
 		args[i] = p
 	}
 	ok := int32(c.call("EditRule", uintptr(id), ptr(args[0]), ptr(args[1]), ptr(args[2]), ptr(args[3]),
-		uintptr(protocol), uintptr(action), uintptr(proxyID))) != 0
+		uintptr(protocol), uintptr(action), uintptr(proxyID), boolArg(localhostViaProxy))) != 0
 	runtime.KeepAlive(args)
 	if !ok {
 		return errors.New("分流核心拒绝了分流规则")
@@ -206,11 +208,6 @@ func (c *Core) SetLocalhostProxyPorts(ports []uint16) error {
 	c.call("SetLocalhostProxyPorts", uintptr(unsafe.Pointer(&buf[0])), uintptr(len(ports)))
 	runtime.KeepAlive(buf)
 	return nil
-}
-
-// SetLocalhostViaProxy controls whether 127.0.0.0/8 and ::1 traffic may be proxied.
-func (c *Core) SetLocalhostViaProxy(enable bool) {
-	c.call("SetLocalhostViaProxy", boolArg(enable))
 }
 
 // SetTrafficLoggingEnabled toggles ProxyBridge's per-connection logging.

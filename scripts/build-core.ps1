@@ -79,16 +79,16 @@ if ($ZigPath) {
     }
     if ($zigDLL -ne $dll) { Copy-Item -LiteralPath $zigDLL -Destination $dll -Force }
 } else {
-    # Flags mirror upstream Windows\compile.ps1 (v4.1.0).
+    # Flags mirror upstream Windows\compile.ps1 (v4.4.0).
     $quotedSources = ($sources | ForEach-Object { '"' + $_ + '"' }) -join ' '
-    $clArgs = '/nologo /O2 /Ot /GL /Gy /W4 /wd4100 /wd4189 /wd4267 /wd4244 /wd4996 ' +
+    $clArgs = '/nologo /utf-8 /O2 /Ot /GL /Gy /W4 /wd4100 /wd4189 /wd4267 /wd4244 /wd4996 ' +
         '/D_CRT_SECURE_NO_WARNINGS /D_WINSOCK_DEPRECATED_NO_WARNINGS /DPROXYBRIDGE_EXPORTS /DNDEBUG ' +
         '/arch:SSE2 /fp:fast /GS /guard:cf /Qpar ' +
         "/I`"$winDivert\include`" $quotedSources /LD " +
         "/Fo`"$workDir\\`" " +
         '/link /LTCG /OPT:REF /OPT:ICF /RELEASE /DYNAMICBASE /NXCOMPAT /guard:cf ' +
         "/LIBPATH:`"$winDivert\x64`" WinDivert.lib ws2_32.lib iphlpapi.lib " +
-        "/OUT:`"$dll`""
+        "/IMPLIB:`"$workDir\ProxyBridgeCore.lib`" /OUT:`"$dll`""
 
     $cmd = "`"$vcvars`" x64 >nul && cl.exe $clArgs"
     cmd /c $cmd

@@ -1,3 +1,4 @@
+diff --git a/ProxyBridge.c b/ProxyBridge.c
 --- a/ProxyBridge.c
 +++ b/ProxyBridge.c
 @@ -1,4 +1,6 @@
@@ -7,7 +8,7 @@
 
  // Core: shared globals, WinDivert packet loop, lifecycle (Start/Stop), DllMain.
 
-@@ -1118,68 +1120,334 @@
+@@ -1155,68 +1157,334 @@
  }
 
 
@@ -389,7 +390,7 @@
  }
 
  PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
-@@ -1188,6 +1456,9 @@
+@@ -1225,6 +1493,9 @@
      INT16 priority = 123;
 
      if (running)
@@ -399,7 +400,7 @@
          return FALSE;
 
      InitializeSRWLock(&lock);
-@@ -1197,8 +1468,6 @@
+@@ -1234,8 +1505,6 @@
      running = TRUE;
 
      relay_pool_start();   // optional: connections fall back to blocking relay threads without it
@@ -408,7 +409,7 @@
 
      proxy_thread = CreateThread(NULL, 1, local_proxy_server, NULL, 0, NULL);
      if (proxy_thread == NULL)
-@@ -1425,13 +1694,6 @@
+@@ -1460,13 +1729,6 @@
      for (int i = 0; i < 700 && g_handler_threads > 0; i++) Sleep(50);    // up to 35 s
      if (g_handler_threads > 0) log_message("Stop: %ld connection thread(s) still running", (long)g_handler_threads);
 
