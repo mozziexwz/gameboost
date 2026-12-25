@@ -163,7 +163,18 @@ diff --git a/pb_udp.c b/pb_udp.c
      log_message("UDP relay listening on port %d", LOCAL_UDP_RELAY_PORT);
 
      // Datagrams that arrive before the first associations exist wait in the socket buffer instead of being dropped:
-@@ -495,15 +517,21 @@
+@@ -429,7 +451,9 @@
+             if (c->type != PROXY_TYPE_SOCKS5 || !is_proxy_config_used_for_udp(c->config_id)) continue;
+             EnterCriticalSection(&g_up_cs);
+             UDP_PROXY *p = up_find(c->config_id);
+-            ready = p && (p->shared.udp != INVALID_SOCKET || p->fails > 0);
++            // A socket that starts on the shared association stays there and only accepts
++            // the last destination's replies. Give the first dedicated slot the same 2 s budget.
++            ready = p && (p->spare.udp != INVALID_SOCKET || p->fails > 0);
+             LeaveCriticalSection(&g_up_cs);
+         }
+         if (ready) break;
+@@ -495,15 +519,21 @@
          }
      }
 

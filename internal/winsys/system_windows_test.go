@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -195,7 +196,7 @@ func TestAcquireInstance(t *testing.T) {
 func TestExitProgramsLeavesWindowlessProcesses(t *testing.T) {
 	// A copy of ping.exe under a unique name, so nothing else is touched. It
 	// has no window, so the exit command cannot reach it.
-	name := "msboost-test-dummy.exe"
+	name := "msboost-test-dummy-" + strconv.Itoa(os.Getpid()) + ".exe"
 	path := filepath.Join(t.TempDir(), name)
 	src, err := os.ReadFile(filepath.Join(os.Getenv("SystemRoot"), "System32", "PING.EXE"))
 	if err != nil {
@@ -210,7 +211,7 @@ func TestExitProgramsLeavesWindowlessProcesses(t *testing.T) {
 	}
 	defer func() { cmd.Process.Kill(); cmd.Wait() }()
 
-	exited, running, err := ExitPrograms([]string{"MSBOOST-Test-Dummy.exe"}, "ProxyBridge", ProxyBridgeExitCommand, 200*time.Millisecond)
+	exited, running, err := ExitPrograms([]string{strings.ToUpper(name)}, "ProxyBridge", ProxyBridgeExitCommand, 200*time.Millisecond)
 	if err != nil || exited != 0 || running != 1 {
 		t.Fatalf("exited %d, running %d, err %v", exited, running, err)
 	}
