@@ -15,7 +15,8 @@
 [CmdletBinding()]
 param(
     [string]$OutputDir = (Join-Path $PSScriptRoot '..\build\core'),
-    [string]$ZigPath
+    [string]$ZigPath,
+    [switch]$Test
 )
 
 $ErrorActionPreference = 'Stop'
@@ -33,6 +34,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $winDivert 'x64\WinDivert.lib'))) {
 }
 
 if ($ZigPath) {
+    if ($Test) { throw 'The native core tests require MSVC.' }
     $ZigPath = (Resolve-Path -LiteralPath $ZigPath).Path
 } else {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
@@ -50,6 +52,7 @@ if ($ZigPath) {
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 $sources = @(Get-ChildItem -LiteralPath $workDir -Filter '*.c' | Select-Object -ExpandProperty FullName)
 $dll = Join-Path $OutputDir 'ProxyBridgeCore.dll'
+$exports = Join-Path $workDir 'ProxyBridgeCore.def'
 
 if ($ZigPath) {
     # The MinGW macro includes extern, which conflicts with the core's static
@@ -67,7 +70,7 @@ if ($ZigPath) {
     $zigDLL = Join-Path $workDir 'ProxyBridgeCore.dll'
     $zigArgs = @('cc', '-target', 'x86_64-windows-gnu', '-O2', '-shared', '-DNDEBUG', '-DPROXYBRIDGE_EXPORTS',
         '-D_CRT_SECURE_NO_WARNINGS', '-D_WINSOCK_DEPRECATED_NO_WARNINGS', '-I', (Join-Path $winDivert 'include'),
-        '-include', $compat) + $sources + @((Join-Path $winDivert 'x64\WinDivert.lib'),
+        '-include', $compat, '-DPROXYBRIDGE_DEF', $exports) + $sources + @((Join-Path $winDivert 'x64\WinDivert.lib'),
         '-lws2_32', '-liphlpapi', '-o', $zigDLL)
     $zigCacheBefore = $env:ZIG_GLOBAL_CACHE_DIR
     if (-not $zigCacheBefore) { $env:ZIG_GLOBAL_CACHE_DIR = Join-Path $root '.cache\zig-global' }
@@ -82,17 +85,30 @@ if ($ZigPath) {
     # Flags mirror upstream Windows\compile.ps1 (v4.4.0).
     $quotedSources = ($sources | ForEach-Object { '"' + $_ + '"' }) -join ' '
     $clArgs = '/nologo /utf-8 /O2 /Ot /GL /Gy /W4 /wd4100 /wd4189 /wd4267 /wd4244 /wd4996 ' +
-        '/D_CRT_SECURE_NO_WARNINGS /D_WINSOCK_DEPRECATED_NO_WARNINGS /DPROXYBRIDGE_EXPORTS /DNDEBUG ' +
+        '/D_CRT_SECURE_NO_WARNINGS /D_WINSOCK_DEPRECATED_NO_WARNINGS /DPROXYBRIDGE_EXPORTS /DPROXYBRIDGE_DEF /DNDEBUG ' +
         '/arch:SSE2 /fp:fast /GS /guard:cf /Qpar ' +
         "/I`"$winDivert\include`" $quotedSources /LD " +
         "/Fo`"$workDir\\`" " +
         '/link /LTCG /OPT:REF /OPT:ICF /RELEASE /DYNAMICBASE /NXCOMPAT /guard:cf ' +
-        "/LIBPATH:`"$winDivert\x64`" WinDivert.lib ws2_32.lib iphlpapi.lib " +
+        "/DEF:`"$exports`" /LIBPATH:`"$winDivert\x64`" WinDivert.lib ws2_32.lib iphlpapi.lib " +
         "/IMPLIB:`"$workDir\ProxyBridgeCore.lib`" /OUT:`"$dll`""
 
     $cmd = "`"$vcvars`" x64 >nul && cl.exe $clArgs"
     cmd /c $cmd
     if ($LASTEXITCODE -ne 0) { throw "cl.exe failed with exit code $LASTEXITCODE" }
+
+    if ($Test) {
+        $objects = ($sources | ForEach-Object { '"' + [IO.Path]::ChangeExtension($_, '.obj') + '"' }) -join ' '
+        $testExe = Join-Path $workDir 'core-test.exe'
+        $argsTest = "/nologo /utf-8 /W4 /DPROXYBRIDGE_EXPORTS /DPROXYBRIDGE_DEF /I`"$workDir`" /I`"$winDivert\include`" " +
+            "/Fo`"$workDir\core-test.obj`" `"$PSScriptRoot\tests\core.c`" $objects /link /LTCG /OUT:`"$testExe`" " +
+            "/LIBPATH:`"$winDivert\x64`" WinDivert.lib ws2_32.lib iphlpapi.lib"
+        cmd /c "`"$vcvars`" x64 >nul && cl.exe $argsTest"
+        if ($LASTEXITCODE -ne 0) { throw 'Native test build failed' }
+        Copy-Item -LiteralPath (Join-Path $winDivert 'x64\WinDivert.dll') -Destination $workDir
+        & $testExe
+        if ($LASTEXITCODE -ne 0) { throw "Native tests failed with exit code $LASTEXITCODE" }
+    }
 }
 
 Copy-Item -LiteralPath (Join-Path $winDivert 'x64\WinDivert.dll') -Destination $OutputDir -Force

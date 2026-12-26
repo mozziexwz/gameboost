@@ -1,0 +1,21 @@
+diff --git a/ProxyBridge.c b/ProxyBridge.c
+--- a/ProxyBridge.c
++++ b/ProxyBridge.c
+@@ -525,7 +525,7 @@
+
+                 if (action6 == RULE_ACTION_DIRECT)
+                 {
+-                    port_set_direct(sp);
++                    if (pid6 > 0) port_set_direct(sp);
+                     WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+                     continue;
+                 }
+@@ -964,7 +964,7 @@
+                 {
+                     // Cache this decision so all subsequent packets from this port
+                     // fast-path at the top of the outbound branch (zero kernel calls).
+-                    port_set_direct(src_port);
++                    if (pid > 0) port_set_direct(src_port);
+                     // Unmodified packet no checksum needed
+                     WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
+                     continue;

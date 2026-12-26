@@ -208,6 +208,7 @@ export function Home(props: {
     return (
         <div className="page home">
             <HomeAlerts key={error.id}>
+                {running && st.lastError && <Banner kind="error">{st.lastError}</Banner>}
                 {error.message && <Banner kind="error" onClose={() => setError('')}>{error.message}</Banner>}
                 {props.notices}
                 {o.lockError && <Banner kind="error">{o.lockError}</Banner>}
@@ -284,7 +285,7 @@ export function Home(props: {
 
             <section className="home-foot">
                 <div className="state-block">
-                    <div className={'state-title ' + st.state}><span className="dot"/>{stateText[st.state]}</div>
+                    <div className={'state-title ' + st.state}><span className="dot"/>{running && st.lastError ? '连接异常' : stateText[st.state]}</div>
                     {note && <div className={global ? 'state-note global-note' : 'state-note'} title={note}>{note}</div>}
                 </div>
                 <button className={'hero-button ' + (running ? 'stop' : 'start')} disabled={running ? busy || switching : !canStart} onClick={toggle}>

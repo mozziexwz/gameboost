@@ -51,9 +51,8 @@ var exportNames = []string{
 	"SetConnectionCallback", "SetTrafficLoggingEnabled", "Start", "Stop",
 }
 
-// optionalExports exist only in our patched build (patches P4 and P10); older
-// DLLs may lack either one.
-var optionalExports = []string{"SetLocalhostProxyPorts", "GetRelayStartError"}
+// Older builds may lack any of these exports.
+var optionalExports = []string{"SetLocalhostProxyPorts", "GetRelayStartError", "GetRelayStatus"}
 
 // Core is a loaded ProxyBridgeCore.dll. The engine keeps global state, so
 // only one Core should be used per process. Never unload it while worker
@@ -322,7 +321,28 @@ func (c *Core) EnableConnections(on bool) {
 	}
 }
 
-func (c *Core) IPv6RelayFailed() bool { return ipv6RelayFailed.Load() }
+const (
+	RelayTCP4 uint32 = 1 << iota
+	RelayTCP6
+	RelayUDP4
+	RelayUDP6
+)
+
+// GetRelayStatus distinguishes an unavailable API from a stopped relay.
+func (c *Core) GetRelayStatus() (uint32, bool) {
+	if c.procs["GetRelayStatus"] == 0 {
+		return 0, false
+	}
+	return uint32(c.call("GetRelayStatus")), true
+}
+
+func (c *Core) IPv6RelayFailed() bool {
+	if mask, ok := c.GetRelayStatus(); ok {
+		const both = RelayTCP6 | RelayUDP6
+		return mask&both != both
+	}
+	return ipv6RelayFailed.Load()
+}
 
 // Logs delivers queued log lines.
 func Logs() <-chan string { return logQueue }

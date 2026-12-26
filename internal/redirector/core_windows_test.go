@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 // coreDLL locates a ProxyBridgeCore.dll for the ABI test: MSBOOST_CORE_DLL,
@@ -74,6 +76,43 @@ func TestRuleLocalhostABI(t *testing.T) {
 		err = core.EditRule(id, "game.exe", "*", "*", "*", ProtocolTCP, ActionProxy, 9, allow)
 		if err != nil || edit != boolArg(allow) {
 			t.Fatalf("EditRule localhost=%d error=%v", edit, err)
+		}
+	}
+}
+
+// The original MSVC DLL assigned ordinals alphabetically. New optional
+// exports must not shift those ordinals when the linker sorts the names.
+func TestRelayStatusABI(t *testing.T) {
+	core, err := Load(coreDLL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status, ok := core.GetRelayStatus(); !ok {
+		t.Skip("legacy DLL without relay status")
+	} else if status != 0 {
+		t.Fatalf("relay mask before startup = %#x", status)
+	}
+	var module windows.Handle
+	path, err := windows.UTF16PtrFromString(core.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.GetModuleHandleEx(windows.GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, path, &module); err != nil {
+		t.Fatal(err)
+	}
+	for i, name := range []string{
+		"AddProxyConfig", "AddRule", "ClearConnectionLogs", "DeleteProxyConfig", "DeleteRule",
+		"DisableRule", "EditProxyConfig", "EditRule", "EnableRule", "GetFlows", "GetRelayStartError",
+		"GetRulePosition", "MoveRuleToPosition", "SetConnectionCallback", "SetEnabled",
+		"SetLocalhostProxyPorts", "SetLogCallback", "SetLogEveryConnection", "SetTrafficLoggingEnabled",
+		"Start", "Stop", "TestProxyConfig", "TestProxyConfigEx", "GetRelayStatus",
+	} {
+		want, err := windows.GetProcAddress(module, "ProxyBridge_"+name)
+		if err != nil {
+			t.Fatal(name, err)
+		}
+		if got, err := windows.GetProcAddressByOrdinal(module, uintptr(i+1)); err != nil || got != want {
+			t.Fatalf("ordinal %d does not resolve to %s: %v", i+1, name, err)
 		}
 	}
 }
@@ -213,4 +252,20 @@ func TestIPv6StartupLog(t *testing.T) {
 		}
 	}
 	core.Start()
+}
+
+func TestRelayStatusOverridesLog(t *testing.T) {
+	var mask uintptr
+	core := &Core{procs: map[string]uintptr{"GetRelayStatus": syscall.NewCallback(func() uintptr { return mask })}}
+	defer ipv6RelayFailed.Store(ipv6RelayFailed.Load())
+	for mask = 0; mask < 16; mask++ {
+		want := mask&10 != 10
+		ipv6RelayFailed.Store(!want)
+		if got, ok := core.GetRelayStatus(); !ok || got != uint32(mask) || core.IPv6RelayFailed() != want {
+			t.Fatalf("mask %x read as %x, available %v", mask, got, ok)
+		}
+	}
+	if _, ok := (&Core{}).GetRelayStatus(); ok {
+		t.Fatal("old DLL reported a status")
+	}
 }

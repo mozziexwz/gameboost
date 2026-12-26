@@ -14,7 +14,14 @@
 - 新版 AddRule 和 EditRule 最后一个参数控制每条规则的回环代理。正式程序传 FALSE，只有 P4 指定的 TCP 端口例外。加载时检查 GetFlows 导出，避免将旧 DLL 当作新版使用。
 - P5 沿用新版连接跟踪的 PID 和规则 ID。P7 保留动态进程清单，新增和编辑均保留每条规则的回环设置。P8 在分流前只处理一次 DNS 应答，域名缓存继续供新版连接记录使用。
 - P10 的 UDP 启动检查迁至 pb_udp.c。IPv4 端口独占绑定、关联线程创建成功后才报告就绪，无须等待远端。停止时先等关联线程退出，再清理它使用的锁、事件和套接字。
-- Windows x64 实测通过 9 份补丁正向应用、反向检查、MSVC 构建和真实 DLL 测试。管理员运行 scripts/e2e-windows.ps1 -Outbound 所用的两套测试，覆盖端口占用回滚、指定 TCP 代理端口、同目标双 UDP 套接字、进程与目录及 IP 分流、IPv6 和 DNS 断线保护。以上两套测试使用回环节点，未覆盖第三方驱动实际重注入和真实游戏。公网 UDP 行为另行验证。
+- Windows x64 实测通过 15 份补丁正向应用、反向检查、MSVC 构建和真实 DLL 测试。管理员运行 scripts/e2e-windows.ps1 -Outbound 所用的两套测试，覆盖端口占用回滚、指定 TCP 代理端口、同目标双 UDP 套接字、进程与目录及 IP 分流、IPv6 和 DNS 断线保护。以上两套测试使用回环节点，未覆盖第三方驱动实际重注入和真实游戏。公网 UDP 行为另行验证。
+
+### 进程归属、中继状态和停止（P12～P17）
+
+- 未知 PID 仍默认直连，TCP 不缓存这次决定。UDP 按地址族和端口独立记录套接字事件，不借用 TCP 的 PID。捕获新 PID 后，旧归属下的进程缓存、直连决定和代理跟踪记录均失效。稳态 TTL 不变。事件和表查询均未命中时才短暂重试两次。直连包重新注入可能产生 PID 4 的合成 CONNECT，忽略该事件，仍接受系统进程的 BIND 和 UDP 表记录。多个进程同时共享同族同端口仍有歧义。
+- `ProxyBridgeCore.def` 固定原有序号 1～23。可选的 `ProxyBridge_GetRelayStatus` 使用序号 24，低四位依次表示 TCP4、TCP6、UDP4、UDP6 本地中继就绪，不代表远端节点在线。旧 DLL 仍可按日志告警。缺少对应 IPv6 中继时只阻断已匹配代理的 IPv6 包，不提供严格防泄露或 Kill Switch 保证。
+- 停止时的 `Session summary` 分别统计未知 PID、完整路径读取失败、IPv6 中继缺失阻断和无可用代理配置的回退次数。按发生次数累计，不能当作不同连接数或外泄包数。握手等待期间定期检查停止信号，独立代理测试仍沿用 Winsock 超时。
+- `./scripts/build-core.ps1 -Test` 用构建 DLL 的同一批 MSVC 对象运行原生测试，无需启动驱动。
 
 ### UDP 同一套接字切换目标（P11）
 
@@ -45,5 +52,11 @@
 | P9 | `0007-firewall-before-listen.patch` | 在中继监听前校验当前程序的同名入站放行规则，重建禁用、缺少网络配置或协议、限制地址、端口、接口或服务的规则，保留出站规则 | 已纳入构建 |
 | P10 | `0008-relay-startup.patch` | 等待 IPv4 TCP 监听和启用的 IPv4 UDP 绑定就绪再启动分流。IPv6 可选，不等待远端 UDP ASSOCIATE。启动失败时统一调用 `ProxyBridge_Stop`，可通过 `ProxyBridge_GetRelayStartError` 查询端口及 Windows 错误码 | 已纳入构建 |
 | P11 | `0009-udp-destination-recheck.patch` | UDP 换目标时重查分流，直连保留原代理关联，代理命中后才更新目的地址和端口 | 已纳入构建 |
+| P12 | `0010-tcp-unknown-owner.patch` | IPv4/IPv6 TCP 仅缓存已知 PID 的直连决定 | 已纳入构建 |
+| P13 | `0011-udp-socket-owner.patch` | UDP BIND 和 CONNECT 归属、跨进程复用失效、UDP 表短重试 | 已纳入构建 |
+| P14 | `0012-process-image-path.patch` | 1024 个宽字符的进程路径和配套 UTF-8 缓冲区，保留完整路径精确匹配 | 已纳入构建 |
+| P15 | `0013-relay-readiness.patch` | 导出中继就绪位，显式阻断缺少对应中继的 IPv6 代理流量 | 已纳入构建 |
+| P16 | `0014-session-counters.patch` | 四项会话诊断计数，停止时一次汇总 | 已纳入构建 |
+| P17 | `0015-cancel-pending-handshakes.patch` | 允许停止中断中继工作线程的握手接收等待 | 已纳入构建 |
 
 规则名的哈希算法未改动，因此 `internal/redirector.FirewallRuleNames` 能同时算出自编核心和官方核心的规则名。“清理”只删除当前程序对应的入站规则，保留同名出站规则。

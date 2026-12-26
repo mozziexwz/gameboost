@@ -1,0 +1,378 @@
+diff --git a/pb_conntrack.c b/pb_conntrack.c
+--- a/pb_conntrack.c
++++ b/pb_conntrack.c
+@@ -1,6 +1,10 @@
+ #include "pb_internal.h"
+
+ // Connection tracking: the connection table and logged connections.
++
++// Sample once before routing, so an event racing a lookup invalidates
++// the entire old decision, including a cache write that completes later.
++__declspec(thread) LONG udp_packet_generation;
+
+ void add_connection(UINT16 src_port, BOOL is_udp, UINT32 src_ip, UINT32 dest_ip, UINT16 dest_port, UINT32 proxy_config_id, DWORD pid, UINT32 rule_id)
+ {
+@@ -14,6 +18,7 @@
+     while (existing != NULL) {
+         if (existing->src_port == src_port && existing->is_udp == is_udp && !existing->is_ipv6) {
+             existing->is_ipv6 = FALSE;
++            existing->udp_generation = is_udp ? udp_packet_generation : 0;
+             existing->pid = pid;
+             existing->rule_id = rule_id;
+             existing->src_ip = src_ip;
+@@ -37,6 +42,7 @@
+
+     conn->src_port = src_port;
+     conn->is_udp = is_udp;
++    conn->udp_generation = is_udp ? udp_packet_generation : 0;
+     conn->pid = pid;
+     conn->rule_id = rule_id;
+     conn->src_ip = src_ip;
+@@ -62,6 +68,7 @@
+     while (existing != NULL) {
+         if (existing->src_port == src_port && existing->is_udp == is_udp && existing->is_ipv6) {
+             existing->is_ipv6 = TRUE;
++            existing->udp_generation = is_udp ? udp_packet_generation : 0;
+             existing->pid = pid;
+             existing->rule_id = rule_id;
+             memcpy(existing->src_ip6, src_ip6, 16);
+@@ -85,6 +92,7 @@
+
+     conn->src_port = src_port;
+     conn->is_udp = is_udp;
++    conn->udp_generation = is_udp ? udp_packet_generation : 0;
+     conn->pid = pid;
+     conn->rule_id = rule_id;
+     conn->src_ip = 0;
+@@ -137,6 +145,7 @@
+     for (CONNECTION_INFO *c = connection_hash_table[port % CONNECTION_HASH_SIZE]; c != NULL; c = c->next)
+     {
+         if (c->src_port != port || !c->is_udp || !c->is_ipv6 != !is_ipv6) continue;
++        if (c->udp_generation != udp_generation(port, is_ipv6)) break;
+         if (proxy_config_id != NULL) *proxy_config_id = c->proxy_config_id;
+         if (pid != NULL) *pid = c->pid;
+         if (app_ip != NULL) { if (is_ipv6) memcpy(app_ip, c->src_ip6, 16); else memcpy(app_ip, &c->src_ip, 4); }
+@@ -155,6 +164,7 @@
+ {
+     ULONGLONG now = GetTickCount64();
+     int hash = src_port % CONNECTION_HASH_SIZE;
++    udp_packet_generation = udp_generation(src_port, is_ipv6);
+
+     AcquireSRWLockShared(&lock);
+     CONNECTION_INFO *c = connection_hash_table[hash];
+@@ -163,7 +173,8 @@
+     BOOL same = (c->orig_dest_port == dest_port) &&
+                 (is_ipv6 ? memcmp(c->orig_dest_ip6, dest_ip6, 16) == 0 : c->orig_dest_ip == dest_ip);
+     ULONGLONG last = c->last_activity;
+-    BOOL expired = last < now && now - last > UDP_REEVAL_IDLE_MS;
++    BOOL expired = c->udp_generation != udp_packet_generation ||
++                   (last < now && now - last > UDP_REEVAL_IDLE_MS);
+     if (same && !expired)
+         InterlockedExchange64((LONGLONG volatile*)&c->last_activity, (LONGLONG)now);
+     ReleaseSRWLockShared(&lock);
+@@ -176,7 +187,8 @@
+     CONNECTION_INFO **pp = &connection_hash_table[hash];
+     while (*pp != NULL && !((*pp)->src_port == src_port && (*pp)->is_udp && (*pp)->is_ipv6 == is_ipv6)) pp = &(*pp)->next;
+     c = *pp;
+-    if (c != NULL && c->last_activity < now && now - c->last_activity > UDP_REEVAL_IDLE_MS)
++    if (c && (c->udp_generation != udp_packet_generation ||
++              (c->last_activity < now && now - c->last_activity > UDP_REEVAL_IDLE_MS)))
+     {
+         *pp = c->next;
+         free(c);
+@@ -186,7 +198,7 @@
+ }
+
+ #define UDP_DIRECT_SLOTS 4096
+-typedef struct { UINT8 dst[16]; UINT16 sp, dp; BOOL v6; DWORD until; } UDP_DIRECT_ENTRY;
++typedef struct { UINT8 dst[16]; UINT16 sp, dp; BOOL v6; LONG generation; DWORD until; } UDP_DIRECT_ENTRY;
+ static UDP_DIRECT_ENTRY g_udp_direct[UDP_DIRECT_SLOTS];
+
+ static UDP_DIRECT_ENTRY *udp_direct_slot(BOOL v6, const void *dst, UINT16 sp, UINT16 dp, UINT8 key[16])
+@@ -202,7 +214,7 @@
+ {
+     UINT8 key[16];
+     UDP_DIRECT_ENTRY *e = udp_direct_slot(is_ipv6, dst, src_port, dst_port, key);
+-    return e->until != 0 && e->sp == src_port && e->dp == dst_port && e->v6 == is_ipv6 &&
++    return e->generation == udp_packet_generation && e->until != 0 && e->sp == src_port && e->dp == dst_port && e->v6 == is_ipv6 &&
+            memcmp(e->dst, key, 16) == 0 && (int)(e->until - GetTickCount()) > 0;
+ }
+
+@@ -212,6 +224,7 @@
+     UDP_DIRECT_ENTRY *e = udp_direct_slot(is_ipv6, dst, src_port, dst_port, key);
+     memcpy(e->dst, key, 16); e->sp = src_port; e->dp = dst_port; e->v6 = is_ipv6;
+     DWORD u = GetTickCount() + UDP_DIRECT_TTL_MS;
++    e->generation = udp_packet_generation;
+     e->until = u ? u : 1;
+ }
+
+diff --git a/pb_internal.h b/pb_internal.h
+--- a/pb_internal.h
++++ b/pb_internal.h
+@@ -110,6 +110,7 @@
+     UINT8  fin_flags;                  // TCP: 1 = app sent FIN, 2 = relay sent FIN (entry dropped when both seen)
+     DWORD  pid;                        // owning process (shown in the live connections view)
+     UINT32 rule_id;                    // rule that matched (live connections view)
++    LONG udp_generation;
+     volatile LONG64 up_bytes;          // UDP: payload bytes app -> proxy
+     volatile LONG64 down_bytes;        // UDP: payload bytes proxy -> app
+ } CONNECTION_INFO;
+@@ -153,6 +154,7 @@
+ } LOGGED_CONNECTION;
+
+ typedef struct PID_CACHE_ENTRY {
++    LONG udp_generation;
+     UINT32 src_ip;
+     UINT16 src_port;
+     DWORD pid;
+@@ -265,6 +267,10 @@
+ // pb_sockmap.c - owner PID of new outbound TCP connections from WinDivert's SOCKET layer
+ BOOL  sockmap_start(void);
+ void  sockmap_stop(void);
++void sockmap_note_udp(UINT16 port, BOOL v6, DWORD pid);
++DWORD sockmap_lookup_udp(UINT16 port, BOOL v6);
++LONG udp_generation(UINT16 port, BOOL v6);
++extern __declspec(thread) LONG udp_packet_generation;
+ DWORD sockmap_lookup_tcp(UINT16 port);   // 0 = unknown, fall back to the table scan
+ void  sockmap_note_scan(void);
+ DWORD get_process_id_from_connection(UINT32 src_ip, UINT16 src_port);
+diff --git a/pb_process.c b/pb_process.c
+--- a/pb_process.c
++++ b/pb_process.c
+@@ -113,12 +113,8 @@
+ }
+
+ // Get process ID for UDP connection
+-DWORD get_process_id_from_udp_connection(UINT32 src_ip, UINT16 src_port)
+-{
+-    DWORD cached_pid = get_cached_pid(src_ip, src_port, TRUE);
+-    if (cached_pid != 0)
+-        return cached_pid;
+-
++static DWORD scan_udp4(UINT32 src_ip, UINT16 src_port)
++{
+     DWORD pid = 0;
+
+     MIB_UDPTABLE_OWNER_PID *udp_table = (MIB_UDPTABLE_OWNER_PID *)owner_table_fetch(TRUE, AF_INET);
+@@ -157,9 +153,6 @@
+         }
+     }
+
+-    if (pid != 0)
+-        cache_pid(src_ip, src_port, pid, TRUE);
+-
+     return pid;
+ }
+
+@@ -185,7 +178,7 @@
+     return pid;   // buffer is reused, not freed
+ }
+
+-DWORD get_process_id_from_udp_connection_v6(const UINT8 src_ip6[16], UINT16 src_port)
++static DWORD scan_udp6(const UINT8 src_ip6[16], UINT16 src_port)
+ {
+     DWORD pid = 0;
+
+@@ -207,6 +200,46 @@
+     return pid;   // buffer is reused, not freed
+ }
+
++// A newly bound socket can be absent from both the event queue and the
++// table. Retry only on misses. Never look up a TCP owner for a UDP packet.
++static DWORD udp_owner(UINT32 ip, const UINT8 *ip6, UINT16 port)
++{
++    BOOL v6 = ip6 != NULL;
++    DWORD pid = sockmap_lookup_udp(port, v6);
++    if (!pid && !v6) pid = get_cached_pid(ip, port, TRUE);
++    if (pid) return pid;
++
++    for (int attempt = 0; attempt < 3; attempt++)
++    {
++        if (attempt)
++        {
++            LARGE_INTEGER freq, start, now;
++            QueryPerformanceFrequency(&freq);
++            QueryPerformanceCounter(&start);
++            do {
++                pid = sockmap_lookup_udp(port, v6);
++                if (pid) return pid;
++                YieldProcessor();
++                QueryPerformanceCounter(&now);
++            } while ((now.QuadPart - start.QuadPart) * 1000000 < freq.QuadPart * 300);
++        }
++        pid = v6 ? scan_udp6(ip6, port) : scan_udp4(ip, port);
++        if (pid) break;
++    }
++    if (pid && !v6) cache_pid(ip, port, pid, TRUE);
++    return pid;
++}
++
++DWORD get_process_id_from_udp_connection(UINT32 ip, UINT16 port)
++{
++    return udp_owner(ip, NULL, port);
++}
++
++DWORD get_process_id_from_udp_connection_v6(const UINT8 ip[16], UINT16 port)
++{
++    return udp_owner(0, ip, port);
++}
++
+ // Basename of a running process from a toolhelp snapshot. Used when the process cannot be
+ // opened (access denied, protected process) so the rule engine can still match it by name
+ // instead of letting the connection fall through as DIRECT.
+@@ -292,7 +325,9 @@
+             entry->src_port == src_port &&
+             entry->is_udp == is_udp)
+         {
+-            pid = (current_time - entry->timestamp < PID_CACHE_TTL_MS) ? entry->pid : 0;
++            if ((!is_udp || entry->udp_generation == udp_packet_generation) &&
++                current_time - entry->timestamp < PID_CACHE_TTL_MS)
++                pid = entry->pid;
+             break;
+         }
+         entry = entry->next;
+@@ -316,6 +351,7 @@
+             entry->src_port == src_port &&
+             entry->is_udp == is_udp)
+         {
++            entry->udp_generation = is_udp ? udp_packet_generation : 0;
+             entry->pid = pid;
+             entry->timestamp = current_time;
+             ReleaseSRWLockExclusive(&lock);
+@@ -329,6 +365,7 @@
+     {
+         new_entry->src_ip = src_ip;
+         new_entry->src_port = src_port;
++        new_entry->udp_generation = is_udp ? udp_packet_generation : 0;
+         new_entry->pid = pid;
+         new_entry->timestamp = current_time;
+         new_entry->is_udp = is_udp;
+diff --git a/pb_rules.c b/pb_rules.c
+--- a/pb_rules.c
++++ b/pb_rules.c
+@@ -49,15 +49,17 @@
+     // IPv6 has no PID cache. Avoid walking the entire UDP table again in
+     // the same clock tick, and only for an already tracked proxy socket.
+     static __declspec(thread) DWORD pid;
++    static __declspec(thread) LONG generation;
+     static __declspec(thread) UINT16 last_port;
+     static __declspec(thread) UINT8 last_ip[16];
+     static __declspec(thread) ULONGLONG tick;
+     ULONGLONG now = GetTickCount64();
+-    if (pid && now == tick && port == last_port && memcmp(src_ip6, last_ip, 16) == 0 &&
++    if (pid && generation == udp_packet_generation && now == tick && port == last_port && memcmp(src_ip6, last_ip, 16) == 0 &&
+         is_connection_tracked(port, TRUE, TRUE))
+         return pid;
+
+     pid = get_process_id_from_udp_connection_v6(src_ip6, port);
++    generation = udp_packet_generation;
+     last_port = port;
+     memcpy(last_ip, src_ip6, 16);
+     tick = now;
+@@ -910,8 +912,6 @@
+     char process_name[MAX_PROCESS_NAME];
+
+     pid = is_udp ? get_process_id_from_udp_connection(src_ip, src_port) : get_process_id_from_connection(src_ip, src_port);
+-    if (pid == 0 && is_udp)
+-        pid = get_process_id_from_connection(src_ip, src_port);
+     if (pid == 0 && !is_udp)
+         pid = retry_tcp_pid(pid, FALSE, src_ip, NULL, src_port);
+
+diff --git a/pb_sockmap.c b/pb_sockmap.c
+--- a/pb_sockmap.c
++++ b/pb_sockmap.c
+@@ -18,6 +18,38 @@
+
+ typedef struct { volatile LONG pid; volatile LONG tick; } SOCKMAP_ENTRY;
+ static SOCKMAP_ENTRY g_sockmap[65536];
++// Keep both families and TCP separate even when the local port is shared.
++// Only the SOCKET thread publishes. Cached decisions carry its generation.
++typedef struct { SOCKMAP_ENTRY owner; volatile LONG generation; } UDP_OWNER;
++static struct { UDP_OWNER family[2]; } g_sockmap_udp[65536];
++
++LONG udp_generation(UINT16 port, BOOL v6)
++{
++    return g_sockmap_udp[port].family[!!v6].generation;
++}
++
++void sockmap_note_udp(UINT16 port, BOOL v6, DWORD pid)
++{
++    UDP_OWNER *slot = &g_sockmap_udp[port].family[!!v6];
++    LONG previous = slot->owner.pid;
++    InterlockedExchange(&slot->owner.tick, 0);
++    InterlockedExchange(&slot->owner.pid, (LONG)pid);
++    if (previous != (LONG)pid)
++        InterlockedIncrement(&slot->generation);
++    LONG now = (LONG)GetTickCount();
++    InterlockedExchange(&slot->owner.tick, now ? now : 1);
++}
++
++DWORD sockmap_lookup_udp(UINT16 port, BOOL v6)
++{
++    SOCKMAP_ENTRY *e = &g_sockmap_udp[port].family[!!v6].owner;
++    DWORD stamp = (DWORD)e->tick;
++    DWORD pid = (DWORD)e->pid;
++    if (!stamp || stamp != (DWORD)e->tick || GetTickCount() - stamp > SOCKMAP_FRESH_MS)
++        return 0;
++    return pid;
++}
++
+ static HANDLE g_sock_handle = INVALID_HANDLE_VALUE;
+ static HANDLE g_sock_thread = NULL;
+ static volatile LONG g_sock_events = 0, g_sock_hits = 0, g_sock_scans = 0;
+@@ -34,6 +66,15 @@
+             if (!running || err == ERROR_INVALID_HANDLE || err == ERROR_NO_DATA || err == ERROR_OPERATION_ABORTED)
+                 break;
+             Sleep(5);
++            continue;
++        }
++        if (addr.Socket.Protocol == IPPROTO_UDP && addr.Socket.LocalPort && addr.Socket.ProcessId)
++        {
++            // Reinjecting a direct datagram can emit a synthetic CONNECT
++            // from System (PID 4) with the application's port. A real
++            // System socket is still identified by BIND or the UDP table.
++            if (addr.Socket.ProcessId != 4 || addr.Event == WINDIVERT_EVENT_SOCKET_BIND)
++                sockmap_note_udp(addr.Socket.LocalPort, addr.IPv6, addr.Socket.ProcessId);
+             continue;
+         }
+         if (addr.Event == WINDIVERT_EVENT_SOCKET_CONNECT && addr.Socket.Protocol == IPPROTO_TCP &&
+@@ -55,12 +96,13 @@
+ BOOL sockmap_start(void)
+ {
+     ZeroMemory(g_sockmap, sizeof(g_sockmap));
++    ZeroMemory(g_sockmap_udp, sizeof(g_sockmap_udp));
+     g_sock_events = g_sock_hits = g_sock_scans = 0;
+-    g_sock_handle = WinDivertOpen("event == CONNECT", WINDIVERT_LAYER_SOCKET, 0,
++    g_sock_handle = WinDivertOpen("event == CONNECT or (udp and event == BIND)", WINDIVERT_LAYER_SOCKET, 0,
+                                   WINDIVERT_FLAG_SNIFF | WINDIVERT_FLAG_RECV_ONLY);
+     if (g_sock_handle == INVALID_HANDLE_VALUE)
+     {
+-        log_message("Process lookup: socket layer unavailable (%lu), using the TCP table scan", GetLastError());
++        log_message("Process lookup: socket layer unavailable (%lu), using TCP/UDP table scans", GetLastError());
+         return FALSE;
+     }
+     WinDivertSetParam(g_sock_handle, WINDIVERT_PARAM_QUEUE_LENGTH, 16384);
+diff --git a/pb_udp.c b/pb_udp.c
+--- a/pb_udp.c
++++ b/pb_udp.c
+@@ -269,7 +269,8 @@
+     if (n < h || buf[3] != (v6 ? SOCKS5_ATYP_IPV6 : SOCKS5_ATYP_IPV4)) return;
+     UINT32 cfg_id = 0; DWORD pid = 0; UINT8 app[16] = {0};
+     BOOL known = udp_flow_get(port, v6, (UINT32)(n - h), 0, &cfg_id, &pid, app);
+-    PROXY_CONFIG *c = known ? find_proxy_config(cfg_id) : NULL;
++    if (!known) return;
++    PROXY_CONFIG *c = find_proxy_config(cfg_id);
+     UDP_SESSION *s = sess_find(port, v6);
+     // the flow now goes to another proxy, or the port belongs to another program: start over
+     if (s && c && (c->config_id != s->cfg || pid != s->pid)) { sess_close(s); s = NULL; }
+@@ -292,7 +293,9 @@
+     int h = hdr_len(s->v6);
+     if (n < h || buf[2] != 0 || buf[3] != (s->v6 ? SOCKS5_ATYP_IPV6 : SOCKS5_ATYP_IPV4)) return;   // fragment, name, other family
+     s->seen = GetTickCount64();
+-    udp_flow_get(s->port, s->v6, 0, (UINT32)(n - h), NULL, NULL, NULL);
++    DWORD owner;
++    if (!udp_flow_get(s->port, s->v6, 0, (UINT32)(n - h), NULL, &owner, NULL) || owner != s->pid)
++        return;   // never deliver the old socket's late reply to a new process
+     if (s->v6)
+     {
+         struct sockaddr_in6 t = {0};

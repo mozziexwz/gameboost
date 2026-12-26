@@ -137,7 +137,9 @@ type Deps struct {
 	StartEngine    func(*engine.Config) (CoreEngine, error)
 	LoadRedirector func() (Redirector, error) // called once, on first start
 	// StartDNS protects machine DNS while the acceleration session is active.
-	StartDNS func(probe.Proxy, []doh.Flow) (io.Closer, error)
+	StartDNS     func(probe.Proxy, []doh.Flow) (io.Closer, error)
+	watchNetwork func(chan<- struct{}) (func() error, error)
+	collectDNS   func() ([]string, error)
 	// PrepareRuntime, when set, checks the redirector's files before every
 	// start and keeps them locked until release is called after the start.
 	PrepareRuntime func() (release func(), err error)
@@ -206,10 +208,12 @@ type session struct {
 	since   time.Time
 	secrets []string
 
-	local    *sysproxy.Server
-	pure     bool
-	takeover *proxyTakeover // nil when SystemProxies is not set
-	dns      io.Closer
+	local          *sysproxy.Server
+	pure           bool
+	takeover       *proxyTakeover // nil when SystemProxies is not set
+	dns            io.Closer
+	stopNetwork    func()
+	networkWarning string
 
 	diag      *connDiag
 	stopTrace func() // ends TraceConnections; only after the redirector stopped
@@ -224,6 +228,7 @@ type Controller struct {
 	// Lifecycle and maintenance hold operation across system and DLL calls.
 	// Check uses only idleBusy so a slow network probe never delays shutdown.
 	operation sync.Mutex
+	networkOp sync.Mutex // Stop queues behind a DNS swap, never a tunnel probe.
 	mu        sync.Mutex
 	quitting  bool
 	state     State
@@ -271,6 +276,7 @@ func (c *Controller) statusLocked() Status {
 	st := Status{State: c.state, Config: c.settings.CurrentConfig, LastError: c.lastErr}
 	if c.session != nil {
 		st.Config = c.session.config
+		st.LastError = c.session.networkWarning
 		st.Transport = c.session.transport
 		st.Since = c.session.since
 		stats := c.session.eng.Stats()
@@ -667,6 +673,13 @@ func (c *Controller) Start() (warnings []string, err error) {
 	c.emit()
 
 	sess, warnings, err := c.startSession(settings)
+	if err == nil && !sess.pure && c.deps.watchNetwork != nil {
+		if watchErr := c.startNetworkWatch(sess); watchErr != nil {
+			sess.networkWarning = "无法监听网络变化，切网或唤醒后请重新加速"
+			c.log.Printf(logx.App, "%s：%v", sess.networkWarning, watchErr)
+			warnings = append(warnings, sess.networkWarning)
+		}
+	}
 
 	c.mu.Lock()
 	if err != nil {
@@ -887,11 +900,7 @@ func (c *Controller) startSession(s store.Settings) (sess *session, warnings []s
 		return nil, nil, errors.New("分流启动失败，详细原因见日志")
 	}
 	undo = append(undo, func() error { return undoResult(red.Stop(), "停止分流中继") })
-	cache, ok := dns.(interface{ FlushCache() error })
-	if !ok {
-		return nil, nil, errors.New("DNS 服务不支持清理缓存")
-	}
-	if err := cache.FlushCache(); err != nil {
+	if err := flushDNS(dns); err != nil {
 		return nil, nil, err
 	}
 	if relay, ok := red.(interface{ IPv6RelayWarning() string }); ok {
@@ -1019,7 +1028,10 @@ func (c *Controller) redirector() (Redirector, error) {
 // Stop ends acceleration: interception first, then rules, the driver and the
 // core. Existing game connections through the node are closed.
 func (c *Controller) Stop() error {
-	if !c.operation.TryLock() {
+	c.networkOp.Lock()
+	locked := c.operation.TryLock()
+	c.networkOp.Unlock()
+	if !locked {
 		return ErrBusy
 	}
 	defer c.operation.Unlock()
@@ -1042,6 +1054,9 @@ func (c *Controller) stop() error {
 	restoreProxy := c.settings.Mode != store.ModeGlobal && (c.settings.SystemProxy || sess.local != nil)
 	c.mu.Unlock()
 	c.emit()
+	if sess.stopNetwork != nil {
+		sess.stopNetwork()
+	}
 	var restoreErr error
 	if restoreProxy {
 		_, restoreErr = c.restoreProxy()

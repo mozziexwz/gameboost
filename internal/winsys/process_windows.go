@@ -166,7 +166,7 @@ func processImagePath(pid uint32) string {
 		return ""
 	}
 	defer windows.CloseHandle(process)
-	// A configured path fits in the redirector's 1024-byte process buffer.
+	// Keep the UTF-16 capacity in sync with PROCESS_PATH_WCHARS in the DLL.
 	var path [1024]uint16
 	size := uint32(len(path))
 	if err := windows.QueryFullProcessImageName(process, 0, &path[0], &size); err != nil {

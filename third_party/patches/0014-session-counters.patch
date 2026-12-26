@@ -1,0 +1,122 @@
+diff --git a/pb_internal.h b/pb_internal.h
+--- a/pb_internal.h
++++ b/pb_internal.h
+@@ -205,6 +205,10 @@
+ extern SOCKET udp_relay_socket;
+ extern SOCKET udp_relay_socket6;
+ enum { RELAY_TCP4 = 1, RELAY_TCP6 = 2, RELAY_UDP4 = 4, RELAY_UDP6 = 8 };
++typedef struct {
++    volatile LONG64 unknown_pid, missing_path, ipv6_block, proxy_fallback;
++} SESSION_COUNTS;
++extern SESSION_COUNTS g_session_counts;
+ extern volatile LONG g_relay_status;
+ extern volatile BOOL running;
+ extern DWORD g_current_process_id;
+diff --git a/pb_process.c b/pb_process.c
+--- a/pb_process.c
++++ b/pb_process.c
+@@ -285,6 +285,7 @@
+     hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+     if (hProcess == NULL)
+     {
++        InterlockedIncrement64(&g_session_counts.missing_path);
+         return process_basename_from_snapshot(pid, name, name_size);
+     }
+
+@@ -293,10 +294,12 @@
+         // Convert wide string to UTF-8 so Chinese/non-ASCII paths are preserved
+         int converted = WideCharToMultiByte(CP_UTF8, 0, full_path_w, -1, name, (int)name_size, NULL, NULL);
+         CloseHandle(hProcess);
++        if (!converted) InterlockedIncrement64(&g_session_counts.missing_path);
+         return converted > 0;
+     }
+
+     CloseHandle(hProcess);
++    InterlockedIncrement64(&g_session_counts.missing_path);
+     return process_basename_from_snapshot(pid, name, name_size);
+ }
+
+diff --git a/pb_proxy.c b/pb_proxy.c
+--- a/pb_proxy.c
++++ b/pb_proxy.c
+@@ -56,8 +56,11 @@
+ {
+     if (action != RULE_ACTION_PROXY) return action;
+     PROXY_CONFIG *cfg = find_proxy_config(proxy_config_id);
+-    if (cfg == NULL || cfg->host[0] == '\0' || cfg->port == 0) return RULE_ACTION_DIRECT;
+-    if (is_udp && cfg->type != PROXY_TYPE_SOCKS5) return RULE_ACTION_DIRECT;
++    if (!cfg || !cfg->host[0] || !cfg->port || (is_udp && cfg->type != PROXY_TYPE_SOCKS5))
++    {
++        InterlockedIncrement64(&g_session_counts.proxy_fallback);
++        return RULE_ACTION_DIRECT;
++    }
+     return action;
+ }
+
+diff --git a/pb_rules.c b/pb_rules.c
+--- a/pb_rules.c
++++ b/pb_rules.c
+@@ -95,7 +95,11 @@
+     if (pid == 0 && !is_udp)
+         pid = retry_tcp_pid(pid, TRUE, 0, src_ip6, src_port);
+     if (out_pid) *out_pid = pid;
+-    if (pid == 0) return RULE_ACTION_DIRECT;
++    if (pid == 0)
++    {
++        InterlockedIncrement64(&g_session_counts.unknown_pid);
++        return RULE_ACTION_DIRECT;
++    }
+     if (pid == g_current_process_id) return RULE_ACTION_DIRECT;
+     if (is_udp ? !udp_process_name(pid, process_name)
+                : !get_process_name_from_pid(pid, process_name, sizeof(process_name)))
+@@ -920,7 +924,10 @@
+         *out_pid = pid;
+
+     if (pid == 0)
++    {
++        InterlockedIncrement64(&g_session_counts.unknown_pid);
+         return RULE_ACTION_DIRECT;
++    }
+
+     // Auto-exclude: Always bypass the process that loaded this DLL (prevents loops)
+     if (pid == g_current_process_id)
+diff --git a/ProxyBridge.c b/ProxyBridge.c
+--- a/ProxyBridge.c
++++ b/ProxyBridge.c
+@@ -1493,6 +1493,7 @@
+     return TRUE;
+ }
+
++SESSION_COUNTS g_session_counts;
+ volatile LONG g_relay_status;
+
+ DWORD ProxyBridge_GetRelayStatus(void)
+@@ -1503,7 +1504,10 @@
+ static RuleAction guard_ipv6_relay(RuleAction action, LONG bit)
+ {
+     if (action == RULE_ACTION_PROXY && !(g_relay_status & bit))
++    {
++        InterlockedIncrement64(&g_session_counts.ipv6_block);
+         return RULE_ACTION_BLOCK;
++    }
+     return action;
+ }
+
+@@ -1564,6 +1568,7 @@
+     if (!fw_ensure_rule())
+         return FALSE;
+
++    ZeroMemory(&g_session_counts, sizeof(g_session_counts));
+     InitializeSRWLock(&lock);
+     dns_cache_init();
+     udp_direct_reset();
+@@ -1788,6 +1793,9 @@
+     memset((void*)port_direct_bitmap,  0, sizeof(port_direct_bitmap));
+
+     bridge_stop();  // MSBOOST patch P5
++    log_message("Session summary: unknown_pid=%lld missing_path=%lld ipv6_block=%lld proxy_fallback=%lld",
++                g_session_counts.unknown_pid, g_session_counts.missing_path,
++                g_session_counts.ipv6_block, g_session_counts.proxy_fallback);
+     log_message("ProxyBridge stopped");
+
+     return TRUE;

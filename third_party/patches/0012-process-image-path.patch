@@ -1,0 +1,27 @@
+diff --git a/pb_internal.h b/pb_internal.h
+--- a/pb_internal.h
++++ b/pb_internal.h
+@@ -24,7 +24,8 @@
+ #define MAXBUF 0xFFFF
+ #define LOCAL_PROXY_PORT 34010
+ #define LOCAL_UDP_RELAY_PORT 34011  // its running UDP port still make sure to not run on same port as TCP, opening same port and tcp and udp cause issue and handling port at relay server response injection
+-#define MAX_PROCESS_NAME 1024        // one process image name / path read from the OS
++#define PROCESS_PATH_WCHARS 1024
++#define MAX_PROCESS_NAME (3 * PROCESS_PATH_WCHARS)        // one process image name / path read from the OS
+ #define VERSION "4.4.0"
+ #define PID_CACHE_SIZE 1024
+ #define PID_CACHE_TTL_MS 30000
+diff --git a/pb_process.c b/pb_process.c
+--- a/pb_process.c
++++ b/pb_process.c
+@@ -266,8 +266,8 @@
+ BOOL get_process_name_from_pid(DWORD pid, char *name, DWORD name_size)
+ {
+     HANDLE hProcess;
+-    WCHAR full_path_w[MAX_PATH];
+-    DWORD path_len = MAX_PATH;
++    WCHAR full_path_w[PROCESS_PATH_WCHARS];
++    DWORD path_len = ARRAYSIZE(full_path_w);
+
+     if (pid == 0)
+     {

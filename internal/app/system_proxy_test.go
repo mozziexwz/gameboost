@@ -169,6 +169,10 @@ func TestHybridSystemProxy(t *testing.T) {
 
 func TestPureSystemProxy(t *testing.T) {
 	h := newHarness(t, nil)
+	h.c.deps.watchNetwork = func(chan<- struct{}) (func() error, error) {
+		t.Fatal("pure proxy started network watcher")
+		return nil, nil
+	}
 	h.sys.conflicts = []Conflict{{Blocking: true}}
 	h.c.deps.StartDNS = func(probe.Proxy, []doh.Flow) (io.Closer, error) { t.Fatal("pure proxy opened DNS"); return nil, nil }
 	p := &proxyFixture{apply: func(string) error { return nil }}

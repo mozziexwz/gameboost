@@ -24,6 +24,7 @@ type dialFunc = func(context.Context, string, int) (net.Conn, error)
 var dnsFlush = windows.NewLazySystemDLL("dnsapi.dll").NewProc("DnsFlushResolverCache")
 
 type Session struct {
+	servers   []string
 	driver    *driver
 	packet    uintptr
 	tailDrop  uintptr
@@ -69,7 +70,8 @@ func start(dllPath string, servers []string, bypass []doh.Flow, exchange exchang
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Session{
-		driver: d, ctx: ctx, cancel: cancel, exchange: newDNSCache(exchange).exchange, dial: dial, log: log,
+		servers: slices.Clone(servers),
+		driver:  d, ctx: ctx, cancel: cancel, exchange: newDNSCache(exchange).exchange, dial: dial, log: log,
 		udpWork: make(chan struct{}, 128), tcpWork: make(chan struct{}, 64),
 		listeners: make(map[uint16]*net.TCPListener),
 		tcp:       make(map[uint16]uint16), reply: make(map[uint16]uint16),
@@ -280,6 +282,9 @@ func (s *Session) relayEncrypted(client *net.TCPConn, port uint16) {
 	}
 	relayStream(s.ctx, client, up, 2*time.Minute)
 }
+
+// Servers is the adapter snapshot used to build the live WinDivert filters.
+func (s *Session) Servers() []string { return slices.Clone(s.servers) }
 
 // FlushCache discards answers from the resolver path that just changed.
 func (s *Session) FlushCache() error {

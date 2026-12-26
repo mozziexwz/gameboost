@@ -1,0 +1,208 @@
+diff --git a/pb_internal.h b/pb_internal.h
+--- a/pb_internal.h
++++ b/pb_internal.h
+@@ -204,6 +204,8 @@
+ extern volatile BOOL g_proxy_enabled;   // FALSE = paused: new connections are neither proxied nor blocked (existing ones carry on)
+ extern SOCKET udp_relay_socket;
+ extern SOCKET udp_relay_socket6;
++enum { RELAY_TCP4 = 1, RELAY_TCP6 = 2, RELAY_UDP4 = 4, RELAY_UDP6 = 8 };
++extern volatile LONG g_relay_status;
+ extern volatile BOOL running;
+ extern DWORD g_current_process_id;
+ extern BOOL g_traffic_logging_enabled;
+diff --git a/pb_relay.c b/pb_relay.c
+--- a/pb_relay.c
++++ b/pb_relay.c
+@@ -74,14 +74,14 @@
+     {
+         int v6only = 1;
+         setsockopt(listen_sock6, IPPROTO_IPV6, IPV6_V6ONLY, (const char*)&v6only, sizeof(v6only));
+-        setsockopt(listen_sock6, SOL_SOCKET, SO_REUSEADDR, (const char*)&on, sizeof(on));
+         setsockopt(listen_sock6, IPPROTO_TCP, TCP_NODELAY, (const char*)&nodelay, sizeof(nodelay));
+         struct sockaddr_in6 addr6;
+         memset(&addr6, 0, sizeof(addr6));
+         addr6.sin6_family = AF_INET6;
+         addr6.sin6_addr = in6addr_any;   // same reason as IPv4: accept on any local address
+         addr6.sin6_port = htons(g_local_relay_port);
+-        if (bind(listen_sock6, (struct sockaddr*)&addr6, sizeof(addr6)) == SOCKET_ERROR ||
++        if (setsockopt(listen_sock6, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&on, sizeof(on)) == SOCKET_ERROR ||
++            bind(listen_sock6, (struct sockaddr*)&addr6, sizeof(addr6)) == SOCKET_ERROR ||
+             listen(listen_sock6, SOMAXCONN) == SOCKET_ERROR)
+         {
+             log_message("IPv6 listen failed (%d)", WSAGetLastError());
+@@ -94,9 +94,11 @@
+         }
+     }
+
++    InterlockedOr(&g_relay_status, RELAY_TCP4 | (listen_sock6 != INVALID_SOCKET ? RELAY_TCP6 : 0));
+     if (!SetEvent((HANDLE)arg))  // IPv4 TCP bind and listen succeeded
+     {
+         DWORD error = GetLastError();
++        InterlockedAnd(&g_relay_status, ~(RELAY_TCP4 | RELAY_TCP6));
+         closesocket(listen_sock);
+         if (listen_sock6 != INVALID_SOCKET) closesocket(listen_sock6);
+         WSACleanup();
+@@ -186,6 +188,7 @@
+         }
+     }
+
++    InterlockedAnd(&g_relay_status, ~(RELAY_TCP4 | RELAY_TCP6));
+     closesocket(listen_sock);
+     if (listen_sock6 != INVALID_SOCKET) closesocket(listen_sock6);
+     WSACleanup();
+diff --git a/pb_udp.c b/pb_udp.c
+--- a/pb_udp.c
++++ b/pb_udp.c
+@@ -436,6 +436,7 @@
+     InterlockedExchange(&g_worker_stop, 0);
+     HANDLE worker = g_up_wake ? CreateThread(NULL, 0, assoc_worker, NULL, 0, NULL) : NULL;
+     // Report local readiness only. Remote SOCKS5 associations are asynchronous.
++    if (worker) InterlockedOr(&g_relay_status, RELAY_UDP4 | (udp_relay_socket6 != INVALID_SOCKET ? RELAY_UDP6 : 0));
+     if (!worker || !SetEvent((HANDLE)arg))
+     {
+         error = GetLastError();
+@@ -523,6 +524,7 @@
+     }
+
+ shutdown:
++    InterlockedAnd(&g_relay_status, ~(RELAY_UDP4 | RELAY_UDP6));
+     if (worker)
+     {
+         InterlockedExchange(&g_worker_stop, 1);
+diff --git a/ProxyBridge.c b/ProxyBridge.c
+--- a/ProxyBridge.c
++++ b/ProxyBridge.c
+@@ -162,6 +162,8 @@
+ }
+ #define WinDivertSend(h, p, l, s, a) pb_divert_send((h), (p), (l), (a))
+
++static RuleAction guard_ipv6_relay(RuleAction action, LONG bit);
++
+ DWORD WINAPI packet_processor(LPVOID arg)
+ {
+     unsigned char packet[MAXBUF];
+@@ -226,7 +228,7 @@
+                     UINT16 dp = ntohs(udp_header->DstPort);
+
+                     // relay -> app: the header the relay kept names the real sender
+-                    if (sp == LOCAL_UDP_RELAY_PORT)
++                    if (sp == LOCAL_UDP_RELAY_PORT && (g_relay_status & RELAY_UDP6))
+                     {
+                         if (!udp_hdr_strip(packet, &packet_len, NULL, ipv6_header, udp_header)) continue;
+                         // ::1 loopback: keep OUTBOUND so the loopback adapter echo
+@@ -240,6 +242,7 @@
+
+                     if (udp_flow_validate(sp, TRUE, 0, (const UINT8*)ipv6_header->DstAddr, dp))
+                     {
++                        if (guard_ipv6_relay(RULE_ACTION_PROXY, RELAY_UDP6) == RULE_ACTION_BLOCK) continue;
+                         if (!udp_hdr_insert(packet, &packet_len, NULL, ipv6_header, udp_header)) continue;
+                         udp_header->DstPort = htons(LOCAL_UDP_RELAY_PORT);
+                         static const UINT8 _lb6u2[16]={0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+@@ -293,6 +296,7 @@
+                     if (action6u == RULE_ACTION_PROXY && (dp == 546 || dp == 547))
+                         action6u = RULE_ACTION_DIRECT;
+
++                    action6u = guard_ipv6_relay(action6u, RELAY_UDP6);
+                     if (g_connection_callback != NULL && pid6u > 0)
+                     {
+                         // Fold the 128-bit destination into a 32-bit key so the log-dedup
+@@ -400,7 +404,7 @@
+                 }
+
+                 // relay response: restore original src port and fix up addresses
+-                if (sp == (UINT16)g_local_relay_port)
++                if (sp == (UINT16)g_local_relay_port && (g_relay_status & RELAY_TCP6))
+                 {
+                     UINT16 client_sp = ntohs(tcp_header->DstPort);
+                     UINT8  orig_dst6[16];
+@@ -427,6 +431,7 @@
+
+                 if (is_connection_tracked(sp, FALSE, TRUE))
+                 {
++                    if (guard_ipv6_relay(RULE_ACTION_PROXY, RELAY_TCP6) == RULE_ACTION_BLOCK) continue;
+                     if (tcp_header->Rst) { remove_connection(sp, FALSE, TRUE); port_clear(sp); }
+                     else if (tcp_header->Fin) connection_fin(sp, TRUE, 1);
+                     tcp_header->DstPort = htons(g_local_relay_port);
+@@ -483,6 +488,7 @@
+                         action6 = RULE_ACTION_DIRECT;
+                 }
+
++                action6 = guard_ipv6_relay(action6, RELAY_TCP6);
+                 if (g_connection_callback != NULL && tcp_header->Syn && !tcp_header->Ack && pid6 > 0)
+                 {
+                     // Fold the 128-bit destination into a 32-bit dedup key so different
+@@ -1485,6 +1491,20 @@
+     }
+     log_message("Windows Firewall: MpsSvc is stopped or absent, skipping the relay rule");
+     return TRUE;
++}
++
++volatile LONG g_relay_status;
++
++DWORD ProxyBridge_GetRelayStatus(void)
++{
++    return (DWORD)InterlockedCompareExchange(&g_relay_status, 0, 0);
++}
++
++static RuleAction guard_ipv6_relay(RuleAction action, LONG bit)
++{
++    if (action == RULE_ACTION_PROXY && !(g_relay_status & bit))
++        return RULE_ACTION_BLOCK;
++    return action;
+ }
+
+ static DWORD relay_start_error;
+diff --git a/ProxyBridge.h b/ProxyBridge.h
+--- a/ProxyBridge.h
++++ b/ProxyBridge.h
+@@ -4,7 +4,11 @@
+ #include <windows.h>
+
+ #ifdef PROXYBRIDGE_EXPORTS
++#ifdef PROXYBRIDGE_DEF
++#define PROXYBRIDGE_API
++#else
+ #define PROXYBRIDGE_API __declspec(dllexport)
++#endif
+ #else
+ #define PROXYBRIDGE_API __declspec(dllimport)
+ #endif
+@@ -97,6 +101,8 @@
+ PROXYBRIDGE_API BOOL ProxyBridge_Start(void);
+ // GAMEBOOST P10: after a failed Start, zero means the failure was not a relay.
+ PROXYBRIDGE_API DWORD ProxyBridge_GetRelayStartError(UINT16 *port);
++// Live listeners, low to high: TCP4, TCP6, UDP4, UDP6. Optional since P15.
++PROXYBRIDGE_API DWORD ProxyBridge_GetRelayStatus(void);
+ PROXYBRIDGE_API BOOL ProxyBridge_Stop(void);
+ #ifdef __cplusplus
+ }
+diff --git a/ProxyBridgeCore.def b/ProxyBridgeCore.def
+new file mode 100644
+--- /dev/null
++++ b/ProxyBridgeCore.def
+@@ -0,0 +1,25 @@
++EXPORTS
++    ProxyBridge_AddProxyConfig @1
++    ProxyBridge_AddRule @2
++    ProxyBridge_ClearConnectionLogs @3
++    ProxyBridge_DeleteProxyConfig @4
++    ProxyBridge_DeleteRule @5
++    ProxyBridge_DisableRule @6
++    ProxyBridge_EditProxyConfig @7
++    ProxyBridge_EditRule @8
++    ProxyBridge_EnableRule @9
++    ProxyBridge_GetFlows @10
++    ProxyBridge_GetRelayStartError @11
++    ProxyBridge_GetRulePosition @12
++    ProxyBridge_MoveRuleToPosition @13
++    ProxyBridge_SetConnectionCallback @14
++    ProxyBridge_SetEnabled @15
++    ProxyBridge_SetLocalhostProxyPorts @16
++    ProxyBridge_SetLogCallback @17
++    ProxyBridge_SetLogEveryConnection @18
++    ProxyBridge_SetTrafficLoggingEnabled @19
++    ProxyBridge_Start @20
++    ProxyBridge_Stop @21
++    ProxyBridge_TestProxyConfig @22
++    ProxyBridge_TestProxyConfigEx @23
++    ProxyBridge_GetRelayStatus @24

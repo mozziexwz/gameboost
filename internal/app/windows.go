@@ -64,6 +64,14 @@ func NewWindows(layout store.Layout, log *logx.Logger, corePath string, prepareR
 			return coreAdapter{core}, nil
 		},
 		PrepareRuntime: prepareRuntime,
+		watchNetwork:   winsys.WatchNetwork,
+		collectDNS: func() ([]string, error) {
+			network, err := netenv.Collect()
+			if err != nil {
+				return nil, err
+			}
+			return network.DNSServers(), nil
+		},
 		StartDNS: func(p probe.Proxy, bypass []doh.Flow) (io.Closer, error) {
 			network, err := netenv.Collect()
 			if err != nil {

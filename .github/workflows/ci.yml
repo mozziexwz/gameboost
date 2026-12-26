@@ -21,7 +21,7 @@ jobs:
 
       - name: Build ProxyBridgeCore.dll with MSVC
         shell: pwsh
-        run: ./scripts/build-core.ps1
+        run: ./scripts/build-core.ps1 -Test
 
       - uses: actions/setup-go@v7
         with:
