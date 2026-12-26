@@ -210,6 +210,11 @@ func TestWindowsRoutingE2E(t *testing.T) {
 			}
 			t.Logf("%s：%s 命中经节点回显，非命中旁路", mode, transport)
 		}
+		if mode == store.ModeIP {
+			t.Run("udp-destination-switch", func(t *testing.T) {
+				runChild(t, selected, "udp-switch", e2eHit, true)
+			})
+		}
 		if os.Getenv("GAMEBOOST_E2E_OUTBOUND") == "1" {
 			client := selected
 			if mode == store.ModeIP {
@@ -501,6 +506,10 @@ func TestE2EClient(t *testing.T) {
 	}
 	want := os.Getenv("GAMEBOOST_E2E_ECHO") == "true"
 	dest := os.Getenv("GAMEBOOST_E2E_DEST")
+	if network == "udp-switch" {
+		checkUDPDestinationSwitch(t, dest)
+		return
+	}
 	connect := network == "connect"
 	if connect {
 		network = "tcp4"
@@ -536,6 +545,45 @@ func TestE2EClient(t *testing.T) {
 	echo := err == nil && bytes.Equal(result, data)
 	if echo != want {
 		t.Fatalf("echo=%v, want %v, error %v", echo, want, err)
+	}
+}
+
+// A hit must echo via the peer. A miss must reach the local listener, even
+// when the same unconnected socket has already sent traffic to the peer.
+func checkUDPDestinationSwitch(t *testing.T, hit string) {
+	t.Helper()
+	listen := func(addr string) *net.UDPConn {
+		a, err := net.ResolveUDPAddr("udp4", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := net.ListenUDP("udp4", a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		return c
+	}
+	client := listen("127.0.0.1:0")
+	direct := listen(e2eMiss)
+	proxy, err := net.ResolveUDPAddr("udp4", hit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, viaProxy := range []bool{true, false, false, true} {
+		dst, receiver, source := proxy, client, proxy.String()
+		if !viaProxy {
+			dst, receiver, source = direct.LocalAddr().(*net.UDPAddr), direct, client.LocalAddr().String()
+		}
+		if _, err := client.WriteToUDP([]byte{byte(i)}, dst); err != nil {
+			t.Fatal(err)
+		}
+		_ = receiver.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var buf [2]byte
+		n, from, err := receiver.ReadFromUDP(buf[:])
+		if err != nil || n != 1 || buf[0] != byte(i) || from.String() != source {
+			t.Fatalf("UDP step %d to %s: got %x from %v, want %d from %s, error %v", i, dst, buf[:n], from, i, source, err)
+		}
 	}
 }
 

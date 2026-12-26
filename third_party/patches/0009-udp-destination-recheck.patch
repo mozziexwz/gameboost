@@ -1,0 +1,183 @@
+diff --git a/pb_conntrack.c b/pb_conntrack.c
+--- a/pb_conntrack.c
++++ b/pb_conntrack.c
+@@ -155,7 +155,6 @@
+ {
+     ULONGLONG now = GetTickCount64();
+     int hash = src_port % CONNECTION_HASH_SIZE;
+-    BOOL need_write = FALSE, valid = FALSE;
+
+     AcquireSRWLockShared(&lock);
+     CONNECTION_INFO *c = connection_hash_table[hash];
+@@ -163,32 +162,27 @@
+     if (c == NULL) { ReleaseSRWLockShared(&lock); return FALSE; }
+     BOOL same = (c->orig_dest_port == dest_port) &&
+                 (is_ipv6 ? memcmp(c->orig_dest_ip6, dest_ip6, 16) == 0 : c->orig_dest_ip == dest_ip);
+-    if (c->last_activity < now && now - c->last_activity > UDP_REEVAL_IDLE_MS) need_write = TRUE;   // evict (guard: another thread may have stamped a later tick)
+-    else if (same) { InterlockedExchange64((LONGLONG volatile*)&c->last_activity, (LONGLONG)now); valid = TRUE; }
+-    else need_write = TRUE;                                                   // retarget
+-    ReleaseSRWLockShared(&lock);
+-    if (!need_write) return valid;
++    ULONGLONG last = c->last_activity;
++    BOOL expired = last < now && now - last > UDP_REEVAL_IDLE_MS;
++    if (same && !expired)
++        InterlockedExchange64((LONGLONG volatile*)&c->last_activity, (LONGLONG)now);
++    ReleaseSRWLockShared(&lock);
++
++    // A different destination must pass the normal rules first. Keep the live
++    // flow for late replies; only add_connection[_v6] may retarget it on PROXY.
++    if (!expired) return same;
+
+     AcquireSRWLockExclusive(&lock);
+     CONNECTION_INFO **pp = &connection_hash_table[hash];
+     while (*pp != NULL && !((*pp)->src_port == src_port && (*pp)->is_udp && (*pp)->is_ipv6 == is_ipv6)) pp = &(*pp)->next;
+     c = *pp;
+-    if (c == NULL) { ReleaseSRWLockExclusive(&lock); return FALSE; }
+-    if (c->last_activity < now && now - c->last_activity > UDP_REEVAL_IDLE_MS)
++    if (c != NULL && c->last_activity < now && now - c->last_activity > UDP_REEVAL_IDLE_MS)
+     {
+         *pp = c->next;
+         free(c);
+-        valid = FALSE;
+-    }
+-    else
+-    {
+-        c->orig_dest_port = dest_port;
+-        if (is_ipv6) memcpy(c->orig_dest_ip6, dest_ip6, 16); else c->orig_dest_ip = dest_ip;
+-        c->last_activity = now;
+-        valid = TRUE;
+-    }
+-    ReleaseSRWLockExclusive(&lock);
+-    return valid;
++    }
++    ReleaseSRWLockExclusive(&lock);
++    return FALSE;
+ }
+
+ #define UDP_DIRECT_SLOTS 4096
+diff --git a/pb_internal.h b/pb_internal.h
+--- a/pb_internal.h
++++ b/pb_internal.h
+@@ -271,6 +271,7 @@
+ DWORD get_process_id_from_udp_connection(UINT32 src_ip, UINT16 src_port);
+ DWORD get_process_id_from_connection_v6(const UINT8 src_ip6[16], UINT16 src_port);
+ DWORD get_process_id_from_udp_connection_v6(const UINT8 src_ip6[16], UINT16 src_port);
++BOOL udp_process_name(DWORD pid, char name[MAX_PROCESS_NAME]);
+ BOOL get_process_name_from_pid(DWORD pid, char *name, DWORD name_size);
+ UINT32 pid_cache_hash(UINT32 src_ip, UINT16 src_port, BOOL is_udp);
+ DWORD get_cached_pid(UINT32 src_ip, UINT16 src_port, BOOL is_udp);
+@@ -349,12 +350,9 @@
+ // The UDP relay's view of a proxied UDP flow (by local port and family): its proxy, owner and the app's own address
+ // (any out pointer may be NULL). Adds the payload bytes sent / received and keeps the flow alive, in one lookup.
+ BOOL udp_flow_get(UINT16 port, BOOL is_ipv6, UINT32 up, UINT32 down, UINT32 *proxy_config_id, DWORD *pid, UINT8 app_ip[16]);
+-// UDP flow validation for the app->relay redirect. A UDP "connection" is keyed by source port
+-// only, so it must be re-checked on every datagram: (a) if the destination changed (a socket
+-// that moves to another server, e.g. a voice call migrating) the entry is retargeted, and
+-// (b) if the flow has been idle longer than UDP_REEVAL_IDLE_MS the source port may belong to a
+-// different socket now, so the entry is dropped and the caller re-evaluates the rules.
+-// Returns TRUE if a valid entry exists (and was refreshed), FALSE if not tracked / evicted.
++// Only a fresh match on source port, family and destination IP:port can
++// skip routing. A mismatch leaves the old proxy flow intact. An idle flow
++// is evicted because the port may now belong to another socket.
+ #define UDP_REEVAL_IDLE_MS 20000
+ BOOL udp_flow_validate(UINT16 src_port, BOOL is_ipv6, UINT32 dest_ip, const UINT8 dest_ip6[16], UINT16 dest_port);
+
+diff --git a/pb_rules.c b/pb_rules.c
+--- a/pb_rules.c
++++ b/pb_rules.c
+@@ -41,20 +41,62 @@
+ __declspec(thread) BOOL g_tl_rule_localhost = FALSE;
+ __declspec(thread) UINT32 g_tl_rule_id = 0;
+
++// On rapid destination changes, reuse the last owner lookup and process
++// name only within one clock tick. Re-evaluate the rules on every miss.
++// Neither helper caches a routing verdict or extends the tick on hits.
++static DWORD udp6_rule_pid(const UINT8 src_ip6[16], UINT16 port)
++{
++    // IPv6 has no PID cache. Avoid walking the entire UDP table again in
++    // the same clock tick, and only for an already tracked proxy socket.
++    static __declspec(thread) DWORD pid;
++    static __declspec(thread) UINT16 last_port;
++    static __declspec(thread) UINT8 last_ip[16];
++    static __declspec(thread) ULONGLONG tick;
++    ULONGLONG now = GetTickCount64();
++    if (pid && now == tick && port == last_port && memcmp(src_ip6, last_ip, 16) == 0 &&
++        is_connection_tracked(port, TRUE, TRUE))
++        return pid;
++
++    pid = get_process_id_from_udp_connection_v6(src_ip6, port);
++    last_port = port;
++    memcpy(last_ip, src_ip6, 16);
++    tick = now;
++    return pid;
++}
++
++BOOL udp_process_name(DWORD pid, char name[MAX_PROCESS_NAME])
++{
++    static __declspec(thread) DWORD last_pid;
++    static __declspec(thread) ULONGLONG stamp;
++    static __declspec(thread) char image[MAX_PROCESS_NAME];
++    ULONGLONG now = GetTickCount64();
++    if (pid != 0 && pid == last_pid && now == stamp)
++    {
++        strcpy_s(name, MAX_PROCESS_NAME, image);
++        return TRUE;
++    }
++    if (!get_process_name_from_pid(pid, name, MAX_PROCESS_NAME)) return FALSE;
++    strcpy_s(image, MAX_PROCESS_NAME, name);
++    last_pid = pid;
++    stamp = now;
++    return TRUE;
++}
++
+ RuleAction check_process_rule_v6(const UINT8 src_ip6[16], UINT16 src_port, const UINT8 dest_ip6[16], UINT16 dest_port, BOOL is_udp, DWORD *out_pid, UINT32 *out_proxy_config_id)
+ {
+     g_tl_rule_localhost = FALSE; g_tl_rule_id = 0;
+     DWORD pid;
+     char process_name[MAX_PROCESS_NAME];
+
+-    pid = is_udp ? get_process_id_from_udp_connection_v6(src_ip6, src_port)
++    pid = is_udp ? udp6_rule_pid(src_ip6, src_port)
+                  : get_process_id_from_connection_v6(src_ip6, src_port);
+     if (pid == 0 && !is_udp)
+         pid = retry_tcp_pid(pid, TRUE, 0, src_ip6, src_port);
+     if (out_pid) *out_pid = pid;
+     if (pid == 0) return RULE_ACTION_DIRECT;
+     if (pid == g_current_process_id) return RULE_ACTION_DIRECT;
+-    if (!get_process_name_from_pid(pid, process_name, sizeof(process_name)))
++    if (is_udp ? !udp_process_name(pid, process_name)
++               : !get_process_name_from_pid(pid, process_name, sizeof(process_name)))
+         return RULE_ACTION_DIRECT;
+
+     UINT32 proxy_config_id = 0;
+@@ -884,7 +926,8 @@
+     if (pid == g_current_process_id)
+         return RULE_ACTION_DIRECT;
+
+-    if (!get_process_name_from_pid(pid, process_name, sizeof(process_name)))
++    if (is_udp ? !udp_process_name(pid, process_name)
++               : !get_process_name_from_pid(pid, process_name, sizeof(process_name)))
+         return RULE_ACTION_DIRECT;
+
+     // Use unified rule matching function
+diff --git a/ProxyBridge.c b/ProxyBridge.c
+--- a/ProxyBridge.c
++++ b/ProxyBridge.c
+@@ -303,7 +303,7 @@
+                         UINT32 v6key = dw6[0] ^ dw6[1] ^ dw6[2] ^ dw6[3];
+
+                         char pname[MAX_PROCESS_NAME];
+-                        if (get_process_name_from_pid(pid6u, pname, sizeof(pname)))
++                        if (udp_process_name(pid6u, pname))
+                         {
+                             if (connection_log_wanted(pid6u, v6key, dp, sp, TRUE, action6u))
+                             {
+@@ -667,7 +667,7 @@
+                     {
+                         char process_name[MAX_PROCESS_NAME];
+
+-                        if (pid > 0 && get_process_name_from_pid(pid, process_name, sizeof(process_name)))
++                        if (pid > 0 && udp_process_name(pid, process_name))
+                         {
+                             if (connection_log_wanted(pid, dest_ip, dest_port, src_port, TRUE, action))
+                             {
