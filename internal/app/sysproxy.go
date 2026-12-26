@@ -63,14 +63,14 @@ func proxyDialer(p probe.Proxy) sysproxy.DialFunc {
 
 // startTakeover starts the stand-in proxy and adds its rule; it must run
 // before the game rule is added. Everything it creates is registered in undo.
-func (c *Controller) startTakeover(red Redirector, upstream probe.Proxy, local *sysproxy.Server, processes string, undo *[]func(), secrets *[]string) (*proxyTakeover, error) {
+func (c *Controller) startTakeover(red Redirector, upstream probe.Proxy, local *sysproxy.Server, processes string, undo *[]func() error, secrets *[]string) (*proxyTakeover, error) {
 	server, err := sysproxy.NewServer(proxyDialer(upstream), func(format string, args ...any) {
 		c.log.Printf(logx.App, format, args...)
 	})
 	if err != nil {
 		return nil, err
 	}
-	*undo = append(*undo, func() { server.Close() })
+	*undo = append(*undo, server.Close)
 	user, password := server.Credential()
 	for _, s := range []string{user, password} {
 		c.log.AddSecret(s)
@@ -80,7 +80,7 @@ func (c *Controller) startTakeover(red Redirector, upstream probe.Proxy, local *
 	if err != nil {
 		return nil, err
 	}
-	*undo = append(*undo, func() { red.DeleteProxy(proxyID) })
+	*undo = append(*undo, func() error { return undoResult(red.DeleteProxy(proxyID), "删除接管代理配置") })
 
 	eps := c.externalSystemProxies(local)
 	hosts, ports, enabled := ruleTargets(eps)
@@ -88,24 +88,17 @@ func (c *Controller) startTakeover(red Redirector, upstream probe.Proxy, local *
 	if err != nil {
 		return nil, err
 	}
-	*undo = append(*undo, func() { red.DeleteRule(ruleID) })
-	if !enabled {
-		red.DisableRule(ruleID)
+	*undo = append(*undo, func() error { return undoResult(red.DeleteRule(ruleID), "删除接管规则") })
+	if !enabled && !red.DisableRule(ruleID) {
+		return nil, errors.New("无法停用空的系统代理接管规则")
 	}
 	t := &proxyTakeover{server: server, proxyID: proxyID, ruleID: ruleID, endpoints: eps}
-	c.setLoopbackPorts(red, eps)
-	*undo = append(*undo, func() { red.SetLocalhostProxyPorts(nil) })
+	*undo = append(*undo, func() error { return red.SetLocalhostProxyPorts(nil) })
+	if err := red.SetLocalhostProxyPorts(sysproxy.LoopbackPorts(eps)); err != nil {
+		return nil, fmt.Errorf("设置系统代理接管端口失败：%w", err)
+	}
 	c.logEndpoints(eps, true)
 	return t, nil
-}
-
-// setLoopbackPorts passes loopback proxy ports to the redirector. A core
-// without patch P4 still works for remote proxies, so a failure only logs.
-func (c *Controller) setLoopbackPorts(red Redirector, eps []sysproxy.Endpoint) {
-	ports := sysproxy.LoopbackPorts(eps)
-	if err := red.SetLocalhostProxyPorts(ports); err != nil && len(ports) > 0 {
-		c.log.Printf(logx.App, "%v。发往本机系统代理的请求仍会经由其他代理软件", err)
-	}
 }
 
 func (c *Controller) logEndpoints(eps []sysproxy.Endpoint, starting bool) {
@@ -167,9 +160,12 @@ func (c *Controller) updateTakeoverLocked(t *proxyTakeover, processes string, ep
 		c.log.Printf(logx.App, "切换系统代理接管规则失败，将在下次检测时重试")
 		return false
 	}
+	if err := c.red.SetLocalhostProxyPorts(sysproxy.LoopbackPorts(eps)); err != nil {
+		c.log.Printf(logx.App, "更新系统代理接管端口失败，将在下次检测时重试：%v", err)
+		return false
+	}
 	t.retry = false
 	t.endpoints = eps
-	c.setLoopbackPorts(c.red, eps)
 	return true
 }
 
@@ -205,6 +201,9 @@ type ProxySettings interface {
 }
 
 func proxyOnly(s store.Settings) bool {
+	if s.Mode == store.ModeGlobal {
+		return false
+	}
 	programs, hosts := s.RouteRule()
 	return s.SystemProxy && (programs == "" || hosts == "")
 }
@@ -286,6 +285,10 @@ func (c *Controller) SetSystemProxy(on bool) error {
 	if c.quitting || c.idleBusy || c.state == StateStarting || c.state == StateStopping {
 		c.mu.Unlock()
 		return ErrBusy
+	}
+	if c.settings.Mode == store.ModeGlobal {
+		c.mu.Unlock()
+		return errors.New("全局模式下系统代理已停用，请先切换到进程或 IP 模式")
 	}
 	sess := c.session
 	if sess != nil && sess.pure && !on {

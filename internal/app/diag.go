@@ -12,6 +12,7 @@ import (
 	"github.com/mozziexwz/gameboost/internal/engine"
 	"github.com/mozziexwz/gameboost/internal/logx"
 	"github.com/mozziexwz/gameboost/internal/probe"
+	"github.com/mozziexwz/gameboost/internal/store"
 	"github.com/mozziexwz/gameboost/internal/sysproxy"
 )
 
@@ -20,8 +21,7 @@ import (
 // opened and what the redirector did with each (accelerated, direct), and
 // what the node was asked for and whether anything came back. Each program
 // and target is written once, up to a limit per session, and a summary
-// follows when acceleration stops. Other programs' connections are never
-// written.
+// follows when acceleration stops. Global mode counts all decisions, including exclusions.
 
 // ConnEvent is a decision the redirector reports for a new connection.
 type ConnEvent struct {
@@ -45,8 +45,8 @@ type connStats struct {
 }
 
 type connDiag struct {
-	log    *logx.Logger
-	ipMode bool // only log proxied decisions when matching destinations
+	log  *logx.Logger
+	mode store.RouteMode
 
 	mu        sync.Mutex
 	closed    bool
@@ -115,7 +115,7 @@ func (d *connDiag) decision(ev ConnEvent) {
 	accelerated := strings.HasPrefix(ev.Info, "Proxy")
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	matches := d.exact[name] || accelerated && (d.ipMode || d.patterned[name] || d.folders)
+	matches := d.mode == store.ModeGlobal || d.exact[name] || accelerated && (d.mode == store.ModeIP || d.patterned[name] || d.folders)
 	if d.closed || !matches {
 		return
 	}
@@ -218,8 +218,14 @@ func (d *connDiag) finish() {
 	}
 	d.closed = true
 	s := d.stats
-	d.log.Printf(logx.Conn, "本次统计：名单内程序访问的目标 %d 个（加速 %d、直连 %d、拦截 %d，其中 IPv6 %d 个）；经节点的连接 %d 条（域名 %d、IPv4 地址 %d、IPv6 地址 %d），其中 %d 条没有收到回应",
-		s.accelerated+s.direct+s.blocked, s.accelerated, s.direct, s.blocked, s.ipv6Targets,
+	scope := "名单内程序访问的目标"
+	if d.mode == store.ModeGlobal {
+		scope = "全局模式记录的目标"
+	} else if d.mode == store.ModeIP {
+		scope = "IP 模式代理的目标"
+	}
+	d.log.Printf(logx.Conn, "本次统计：%s %d 个（加速 %d、直连 %d、拦截 %d，其中 IPv6 %d 个）；经节点的连接 %d 条（域名 %d、IPv4 地址 %d、IPv6 地址 %d），其中 %d 条没有收到回应",
+		scope, s.accelerated+s.direct+s.blocked, s.accelerated, s.direct, s.blocked, s.ipv6Targets,
 		s.requests, s.byName, s.byIPv4, s.byIPv6, s.unanswered)
 	if n := s.unloggedDecisions + s.unloggedRequests; n > 0 {
 		d.log.Printf(logx.Conn, "另有 %d 条记录超过每次加速的上限，未逐条写出", n)

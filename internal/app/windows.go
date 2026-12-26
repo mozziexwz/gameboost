@@ -97,6 +97,24 @@ func (a coreAdapter) AddSOCKS5(host string, port uint16, user, password string, 
 
 func (a coreAdapter) DeleteProxy(id uint32) bool { return a.core.DeleteProxyConfig(id) }
 
+func (a coreAdapter) AddDirectRule(processes, hosts string) (uint32, error) {
+	return a.core.AddRule(processes, hosts, "*", "*", redirector.ProtocolBoth, redirector.ActionDirect, 0, false)
+}
+
+func (a coreAdapter) IPv6RelayWarning() string {
+	if !a.core.IPv6RelayFailed() {
+		return ""
+	}
+	network, err := netenv.Collect()
+	if err != nil {
+		return "IPv6 中继监听失败，无法核实本机 IPv6 状态。请检查 TCP 34010 和 UDP 34011 端口占用。"
+	}
+	if network.HasPublicIPv6() {
+		return "本机有 IPv6，但部分 IPv6 中继监听失败。匹配到故障中继的 IPv6 流量将被阻断，不会直连。请检查 TCP 34010 和 UDP 34011 端口占用。"
+	}
+	return ""
+}
+
 func (a coreAdapter) AddProxyRule(processes, hosts string, proxyID uint32) (uint32, error) {
 	return a.core.AddRule(processes, hosts, "*", "*", redirector.ProtocolBoth, redirector.ActionProxy, proxyID, false)
 }
@@ -204,13 +222,13 @@ func (w windowsSystem) Conflicts() []Conflict {
 		out[i] = Conflict{Message: f.Message, Blocking: f.Blocking, Fix: f.Fix}
 	}
 	if err != nil {
-		out = append(out, Conflict{Message: fmt.Sprintf("无法检查 Windows 防火墙入站规则：%v", err)})
+		out = append(out, Conflict{Blocking: true, Message: fmt.Sprintf("无法检查 Windows 防火墙入站规则：%v", err)})
 	}
 	return out
 }
 
-func (w windowsSystem) EnsureRelayFirewallRule() error {
-	return winsys.EnsureFirewallRule(w.exePath, redirector.FirewallRuleNames(w.exePath)[0], func() {
+func (w windowsSystem) EnsureRelayFirewallRule(mode store.RouteMode) (func() error, error) {
+	return winsys.PrepareFirewallRule(w.exePath, redirector.FirewallRuleNames(w.exePath)[0], mode == store.ModeGlobal, func() {
 		if w.log != nil {
 			w.log.Printf(logx.App, "Windows 防火墙服务未运行，跳过配置中继放行规则")
 		}

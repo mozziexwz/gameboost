@@ -60,8 +60,9 @@ func (a *App) startup(ctx context.Context) {
 	} else if err := a.ctl.RecoverSystemProxy(); err != nil {
 		a.settingsErr = strings.TrimSpace(a.settingsErr + " " + err.Error())
 	}
+	settings := a.ctl.Settings()
 	a.tray = startTray(trayIcons{idle: trayIdleIcon, running: trayRunningIcon},
-		trayActions{proxyEnabled: a.ctl.Settings().SystemProxy, proxy: func() {
+		trayActions{mode: settings.Mode, proxyEnabled: settings.SystemProxy, proxy: func() {
 			if err := a.SetSystemProxy(!a.ctl.Settings().SystemProxy); err != nil {
 				a.notify("error", err.Error())
 			} else {
@@ -70,7 +71,8 @@ func (a *App) startup(ctx context.Context) {
 		}, show: a.ShowWindow, toggle: a.toggleFromTray, quit: a.quitFromTray})
 	a.ctl.Watch(func(st app.Status) {
 		runtime.EventsEmit(ctx, "status", toStatusDTO(st))
-		a.tray.setState(st.State, a.ctl.Settings().SystemProxy)
+		settings := a.ctl.Settings()
+		a.tray.setState(st.State, settings.Mode, settings.SystemProxy)
 	})
 
 	bg, cancel := context.WithCancel(ctx)
@@ -155,7 +157,7 @@ func (a *App) toggleFromTray() {
 	switch a.ctl.Status().State {
 	case app.StateRunning:
 		running := a.ctl.RunningProcesses()
-		if a.ctl.Settings().Mode == store.ModeIP || len(running) > 0 {
+		if a.ctl.Settings().Mode != store.ModeProcess || len(running) > 0 {
 			message := "停止加速会断开代理连接。确定停止吗？"
 			if len(running) > 0 {
 				message = "正在运行 " + strings.Join(running, "、") + "。" + message
@@ -213,20 +215,24 @@ func (a *App) Overview() OverviewDTO {
 	list, _ := a.layout.ListConfigs()
 	elevated, conflicts := a.ctl.Preflight()
 	dto := OverviewDTO{
-		SystemProxy:    settings.SystemProxy,
-		Status:         toStatusDTO(a.ctl.Status()),
-		Configs:        toConfigDTOs(list, settings.CurrentConfig),
-		Mode:           string(settings.Mode),
-		Processes:      settings.Processes,
-		ProcessFolders: settings.ProcessFolders,
-		Targets:        settings.Targets,
-		ExitTarget:     app.ExitTargetURL,
-		Transport:      engine.TransportTCP,
-		Elevated:       elevated,
-		Conflicts:      toConflictDTOs(conflicts),
-		SettingsError:  a.settingsErr,
-		DataDir:        a.layout.Root,
-		Version:        versionString(),
+		SystemProxy:        settings.Mode != store.ModeGlobal && settings.SystemProxy,
+		ExcludedProcesses:  settings.ExcludedProcesses,
+		ExcludedFolders:    settings.ExcludedFolders,
+		GlobalDirectCIDRs:  settings.GlobalDirectCIDRs,
+		BuiltinDirectCIDRs: store.BuiltinDirectCIDRs(),
+		Status:             toStatusDTO(a.ctl.Status()),
+		Configs:            toConfigDTOs(list, settings.CurrentConfig),
+		Mode:               string(settings.Mode),
+		Processes:          settings.Processes,
+		ProcessFolders:     settings.ProcessFolders,
+		Targets:            settings.Targets,
+		ExitTarget:         app.ExitTargetURL,
+		Transport:          engine.TransportTCP,
+		Elevated:           elevated,
+		Conflicts:          toConflictDTOs(conflicts),
+		SettingsError:      a.settingsErr,
+		DataDir:            a.layout.Root,
+		Version:            versionString(),
 	}
 	if settings.Transport == engine.TransportUDP {
 		dto.Transport = engine.TransportUDP
@@ -262,20 +268,51 @@ func (a *App) SetSystemProxy(on bool) error {
 }
 
 func (a *App) SetMode(mode string) error {
+	if a.lockErr != nil {
+		return a.lockErr
+	}
 	return a.ctl.SetMode(store.RouteMode(mode))
 }
 
 func (a *App) SetTargets(targets []string) ([]string, error) {
+	if a.lockErr != nil {
+		return nil, a.lockErr
+	}
 	if err := a.ctl.SetTargets(targets); err != nil {
 		return nil, err
 	}
 	return a.ctl.Settings().Targets, nil
 }
 
+func (a *App) ListRunningApps() ([]winsys.RunningApp, error) { return winsys.RunningApps() }
+
+func (a *App) SetGlobalRules(names, folders, cidrs []string) (GlobalRulesDTO, error) {
+	if a.lockErr != nil {
+		return GlobalRulesDTO{}, a.lockErr
+	}
+	if err := a.ctl.SetGlobalRules(names, folders, cidrs); err != nil {
+		return GlobalRulesDTO{}, err
+	}
+	s := a.ctl.Settings()
+	return GlobalRulesDTO{s.ExcludedProcesses, s.ExcludedFolders, s.GlobalDirectCIDRs}, nil
+}
+
+func (a *App) PickExcludeFiles() ([]string, error) {
+	return a.pickPrograms("选择要排除的程序")
+}
+
+func (a *App) PickExcludeFolder() (string, error) {
+	return runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{Title: "选择要排除的程序文件夹"})
+}
+
 // PickProcessFiles asks for Windows executables to add to the process list.
 func (a *App) PickProcessFiles() ([]string, error) {
+	return a.pickPrograms("选择要加速的程序")
+}
+
+func (a *App) pickPrograms(title string) ([]string, error) {
 	return runtime.OpenMultipleFilesDialog(a.ctx, runtime.OpenDialogOptions{
-		Title:   "选择要加速的程序",
+		Title:   title,
 		Filters: []runtime.FileFilter{{DisplayName: "可执行文件 (*.exe)", Pattern: "*.exe"}},
 	})
 }
@@ -289,6 +326,9 @@ func (a *App) PickProcessFolder() (string, error) {
 
 // SetProcessFolders saves the directories used for process routing.
 func (a *App) SetProcessFolders(paths []string) ([]string, error) {
+	if a.lockErr != nil {
+		return nil, a.lockErr
+	}
 	if err := a.ctl.SetProcessFolders(paths); err != nil {
 		return nil, err
 	}
@@ -297,6 +337,9 @@ func (a *App) SetProcessFolders(paths []string) ([]string, error) {
 
 // SetProcesses saves the custom acceleration targets.
 func (a *App) SetProcesses(names []string) ([]string, error) {
+	if a.lockErr != nil {
+		return nil, a.lockErr
+	}
 	if err := a.ctl.SetProcesses(names); err != nil {
 		return nil, err
 	}
@@ -305,6 +348,9 @@ func (a *App) SetProcesses(names []string) ([]string, error) {
 
 // SetProcessRules saves both process rule lists together.
 func (a *App) SetProcessRules(names, folders []string) (ProcessRulesDTO, error) {
+	if a.lockErr != nil {
+		return ProcessRulesDTO{}, a.lockErr
+	}
 	if err := a.ctl.SetProcessRules(names, folders); err != nil {
 		return ProcessRulesDTO{}, err
 	}
@@ -413,9 +459,10 @@ func (a *App) ExportDiagnostics() (string, error) {
 	for _, c := range conflicts {
 		summary = append(summary, "冲突："+c.Message)
 	}
-	summary = append(summary, diagnosticProxyLine(a.ctl.Settings().SystemProxy, a.ctl.Status().LocalProxy))
+	settings := a.ctl.Settings()
+	summary = append(summary, diagnosticProxyLine(settings.Mode != store.ModeGlobal && settings.SystemProxy, a.ctl.Status().LocalProxy))
 	summary = append(summary, app.EnvironmentLines()...)
-	summary = append(summary, diagnosticRuleLines(a.ctl.Settings(), a.ctl.RunningProcesses())...)
+	summary = append(summary, diagnosticRuleLines(settings, a.ctl.RunningProcesses())...)
 	var buf bytes.Buffer
 	if err := writeDiagnostics(&buf, a.layout, summary); err != nil {
 		return "", err

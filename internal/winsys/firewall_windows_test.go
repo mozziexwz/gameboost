@@ -25,7 +25,7 @@ func TestInactiveFirewallSkipsRuleLookupAndSetup(t *testing.T) {
 				t.Fatalf("inactive service returned blocks %+v, err %v", blocks, err)
 			}
 			reported := false
-			err = ensureFirewallRule("", "", func() { reported = true }, serviceState)
+			err = ensureFirewallRule("", "", func() { reported = true }, false, serviceState, nil)
 			if err != nil || !reported {
 				t.Fatalf("inactive service returned err %v, skip reported = %v", err, reported)
 			}
@@ -145,8 +145,11 @@ func TestRepairRelayRuleRechecksRegistry(t *testing.T) {
 		}
 		return "", nil
 	}
+	if err := repairRelayRule(name, exe, true, read, run); err == nil || len(calls) != 0 {
+		t.Fatalf("global startup must preserve stale rules: %v %v", err, calls)
+	}
 	for range 2 {
-		if err := repairRelayRule(name, exe, read, run); err != nil {
+		if err := repairRelayRule(name, exe, false, read, run); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -157,12 +160,12 @@ func TestRepairRelayRuleRechecksRegistry(t *testing.T) {
 	noop := func(...string) (string, error) { return "", nil }
 	for _, s := range []relayFirewallRules{{}, {staleApps: []string{app}}} {
 		state = s
-		if err := repairRelayRule(name, exe, read, noop); err == nil {
+		if err := repairRelayRule(name, exe, false, read, noop); err == nil {
 			t.Fatalf("accepted unverified repair: %+v", s)
 		}
 	}
 	failed := errors.New("read failed")
-	err := repairRelayRule(name, exe, func(string, string) (relayFirewallRules, error) { return relayFirewallRules{}, failed }, run)
+	err := repairRelayRule(name, exe, false, func(string, string) (relayFirewallRules, error) { return relayFirewallRules{}, failed }, run)
 	if !errors.Is(err, failed) || len(calls) != 2 {
 		t.Fatalf("registry error: %v calls=%v", err, calls)
 	}

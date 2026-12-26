@@ -55,10 +55,13 @@ func prepareNode(ctx context.Context, original *appctlpb.ClientProfile,
 		for _, binding := range server.GetPortBindings() {
 			for _, port := range [...]uint16{53, 137, 443, 853, 5353, 5355} {
 				if coversPort(binding, int(port)) {
-					node.flows = append(node.flows, doh.Flow{
-						Endpoint: netip.AddrPortFrom(ip, port),
-						UDP:      binding.GetProtocol() == appctlpb.TransportProtocol_UDP,
-					})
+					for _, candidate := range reachable {
+						addr, _ := netip.AddrFromSlice(candidate)
+						node.flows = append(node.flows, doh.Flow{
+							Endpoint: netip.AddrPortFrom(addr.Unmap(), port),
+							UDP:      binding.GetProtocol() == appctlpb.TransportProtocol_UDP,
+						})
+					}
 				}
 			}
 		}

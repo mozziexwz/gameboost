@@ -35,6 +35,17 @@ func (s Snapshot) Lines() []string {
 	return lines
 }
 
+func (s Snapshot) HasPublicIPv6() bool {
+	for _, a := range s.Adapters {
+		for _, ip := range a.Addresses {
+			if ip.To4() == nil && ip.IsGlobalUnicast() && !ip.IsPrivate() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // DNSServers lists the adapters' DNS servers, each once.
 func (s Snapshot) DNSServers() []string {
 	var servers []string

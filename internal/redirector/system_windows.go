@@ -19,6 +19,7 @@ const (
 	WinDivertService   = "WinDivert"
 	ProxyBridgeService = "ProxyBridgeSvc" // the official ProxyBridge app's service
 
+	relayUDPPort = 34011
 	relayTCPPort = 34010 // ProxyBridge TCP relay (LOCAL_PROXY_PORT)
 )
 
@@ -160,30 +161,37 @@ func stateName(state uint32) string {
 	return fmt.Sprintf("STATE_%d", state)
 }
 
-// RelayPortConflicts finds existing TCP relay listeners without creating a
+// RelayPortConflicts finds existing TCP and UDP relay listeners without creating a
 // socket. Binding a wildcard listener for a probe can trigger Windows Firewall.
-func RelayPortConflicts() []string { return portConflicts(relayTCPPort) }
+func RelayPortConflicts() []string {
+	const udpTableOwnerPID = 1
+	udp := listenerConflicts("UDP", relayUDPPort, getExtendedUDPTable, udpTableOwnerPID,
+		listenerRow{windows.AF_INET, 12, 0, net.IPv4len, 4},
+		listenerRow{windows.AF_INET6, 28, 0, net.IPv6len, 20})
+	return append(portConflicts(relayTCPPort), udp...)
+}
 
 var getExtendedTCPTable = windows.NewLazySystemDLL("iphlpapi.dll").NewProc("GetExtendedTcpTable")
 
-const tcpTableOwnerPIDListener = 3
+var getExtendedUDPTable = windows.NewLazySystemDLL("iphlpapi.dll").NewProc("GetExtendedUdpTable")
+
+// MIB_{TCP,UDP}[6]ROW_OWNER_PID offsets, in bytes.
+type listenerRow struct {
+	family                                 uintptr
+	rowSize, addrStart, addrLen, portStart int
+}
 
 func portConflicts(port int) []string {
-	// The MIB_TCPTABLE_OWNER_PID and MIB_TCP6TABLE_OWNER_PID tables each
-	// start with a DWORD count. Their row layouts differ by address family.
-	tables := [...]struct {
-		family    uintptr
-		rowSize   int
-		addrStart int
-		addrLen   int
-		portStart int
-	}{
-		{windows.AF_INET, 24, 4, net.IPv4len, 8},
-		{windows.AF_INET6, 56, 0, net.IPv6len, 20},
-	}
+	const tcpTableOwnerPIDListener = 3
+	return listenerConflicts("TCP", port, getExtendedTCPTable, tcpTableOwnerPIDListener,
+		listenerRow{windows.AF_INET, 24, 4, net.IPv4len, 8},
+		listenerRow{windows.AF_INET6, 56, 0, net.IPv6len, 20})
+}
+
+func listenerConflicts(protocol string, port int, proc *windows.LazyProc, class uintptr, tables ...listenerRow) []string {
 	var busy []string
 	for _, table := range tables {
-		data := tcpListenerTable(table.family)
+		data := listenerTable(proc, table.family, class)
 		if len(data) < 4 {
 			continue
 		}
@@ -193,7 +201,7 @@ func portConflicts(port int) []string {
 			row := rows[:table.rowSize]
 			if int(binary.BigEndian.Uint16(row[table.portStart:])) == port {
 				host := net.IP(row[table.addrStart : table.addrStart+table.addrLen])
-				busy = append(busy, fmt.Sprintf("TCP %d（%s）", port, host))
+				busy = append(busy, fmt.Sprintf("%s %d（%s）", protocol, port, host))
 				break
 			}
 			rows = rows[table.rowSize:]
@@ -202,12 +210,12 @@ func portConflicts(port int) []string {
 	return busy
 }
 
-func tcpListenerTable(family uintptr) []byte {
+func listenerTable(proc *windows.LazyProc, family, class uintptr) []byte {
 	size := uint32(4096)
 	for range 3 {
 		buf := make([]byte, size)
-		result, _, _ := getExtendedTCPTable.Call(uintptr(unsafe.Pointer(&buf[0])),
-			uintptr(unsafe.Pointer(&size)), 0, family, tcpTableOwnerPIDListener, 0)
+		result, _, _ := proc.Call(uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(unsafe.Pointer(&size)), 0, family, class, 0)
 		if result == 0 {
 			return buf
 		}

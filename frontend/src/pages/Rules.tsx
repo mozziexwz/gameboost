@@ -1,42 +1,51 @@
 import {useEffect, useState} from 'react'
-import {api, errorText, Overview} from '../api'
-import {Banner, Card} from '../components'
+import {api, errorText, modes, Overview, routeModes, RouteMode} from '../api'
+import {Banner, Card, Modal} from '../components'
+import {RunningApps, ruleKey} from './RunningApps'
+
+const lists = {
+    process: ['processes', 'processFolders'],
+    global: ['excludedProcesses', 'excludedFolders', 'globalDirectCidrs'],
+    ip: ['targets'],
+} as const
+type List = typeof lists[RouteMode][number]
+const labels: Record<List, string> = {
+    processes: '程序', processFolders: '文件夹', targets: '目标 IP',
+    excludedProcesses: '排除程序', excludedFolders: '排除文件夹', globalDirectCidrs: '直连网段',
+}
 
 export function Rules(props: {overview: Overview, refresh: () => Promise<void>, onDirtyChange: (dirty: boolean) => void}) {
-    const o = props.overview
-    const {onDirtyChange} = props
+    const {overview: o, onDirtyChange} = props
     const idle = o.status.state === 'idle'
+    const global = o.mode === 'global'
     const ip = o.mode === 'ip'
-    const [ruleType, setRuleType] = useState<'processes' | 'folders'>('processes')
-    const folders = !ip && ruleType === 'folders'
-    const savedProcesses = (o.processes ?? []).join('\n')
-    const savedFolders = (o.processFolders ?? []).join('\n')
-    const savedTargets = (o.targets ?? []).join('\n')
-    const [processText, setProcessText] = useState(savedProcesses)
-    const [folderText, setFolderText] = useState(savedFolders)
-    const [targetText, setTargetText] = useState(savedTargets)
+    const [tabs, setTabs] = useState({process: 0, global: 0, ip: 0})
+    const active = lists[o.mode][tabs[o.mode]]
+    const folders = active === 'processFolders' || active === 'excludedFolders'
+    const hosts = ip || active === 'globalDirectCidrs'
+    const [drafts, setDrafts] = useState<Partial<Record<List, string>>>({})
     const [working, setWorking] = useState(false)
     const [message, setMessage] = useState<{kind: 'error' | 'info', text: string} | null>(null)
-
-    useEffect(() => setProcessText(savedProcesses), [savedProcesses])
-    useEffect(() => setFolderText(savedFolders), [savedFolders])
-    useEffect(() => setTargetText(savedTargets), [savedTargets])
-
-    const [text, setText] = ip ? [targetText, setTargetText]
-        : folders ? [folderText, setFolderText] : [processText, setProcessText]
-    const processesDirty = processText !== savedProcesses
-    const foldersDirty = folderText !== savedFolders
-    const processRulesDirty = processesDirty || foldersDirty
-    const ipDirty = targetText !== savedTargets
-    const currentDirty = ip ? ipDirty : processRulesDirty
-    const label = ip ? '目标 IP' : folders ? '加速文件夹' : '加速进程'
+    const [dialog, setDialog] = useState<'apps' | 'builtin' | null>(null)
+    const locked = !idle || working || !!o.lockError
+    const saved = (key: List) => o[key].join('\n')
+    const value = (key: List) => drafts[key] ?? saved(key)
+    const dirty = (key: List) => value(key) !== saved(key)
+    const changed = (mode: RouteMode) => lists[mode].some(dirty)
+    const anyDirty = routeModes.some(changed)
+    const text = value(active)
+    const edit = (next: string) => setDrafts(d => ({...d, [active]: next}))
 
     useEffect(() => {
-        onDirtyChange(processRulesDirty || ipDirty)
+        onDirtyChange(anyDirty)
         return () => onDirtyChange(false)
-    }, [processRulesDirty, ipDirty, onDirtyChange])
+    }, [anyDirty, onDirtyChange])
+    useEffect(() => {
+        if (!idle) setDialog(null)
+    }, [idle])
 
     const run = async (fn: () => Promise<void>, reload = true) => {
+        if (locked) return
         setMessage(null)
         setWorking(true)
         try {
@@ -49,71 +58,80 @@ export function Rules(props: {overview: Overview, refresh: () => Promise<void>, 
         }
     }
 
+    const add = (paths: string[]) => {
+        if (!paths.length) return
+        const seen = new Set(text.split('\n').map(ruleKey))
+        const added = paths.filter(path => {
+            const key = ruleKey(path)
+            if (seen.has(key)) return false
+            seen.add(key)
+            return true
+        })
+        if (added.length) edit([text.trimEnd(), ...added].filter(Boolean).join('\n'))
+        setMessage({kind: 'info', text: added.length ? '已添加到清单，请点击保存。' : '所选条目已在清单中。'})
+    }
     const pick = () => run(async () => {
-        const paths = folders ? [await api.pickProcessFolder()].filter(Boolean) : await api.pickProcessFiles()
-        if (paths.length > 0) {
-            const current = text.split('\n').filter(Boolean)
-            const added = paths.filter(path => !current.includes(path))
-            if (!added.length) {
-                setMessage({kind: 'info', text: '所选条目已在清单中。'})
-                return
-            }
-            setText([...new Set([...current, ...added])].join('\n'))
-            setMessage({kind: 'info', text: '已添加到清单，请点击保存。'})
-        }
+        if (folders) add([await (global ? api.pickExcludeFolder() : api.pickProcessFolder())].filter(Boolean))
+        else add(await (global ? api.pickExcludeFiles() : api.pickProcessFiles()))
     }, false)
 
     const save = () => run(async () => {
-        if (ip) {
-            setTargetText((await api.setTargets(targetText.split('\n'))).join('\n'))
-        } else {
-            const result = await api.setProcessRules(processText.split('\n'), folderText.split('\n'))
-            setProcessText(result.processes.join('\n'))
-            setFolderText(result.processFolders.join('\n'))
-        }
-        setMessage({kind: 'info', text: ip ? '已保存目标 IP' : '已保存程序和文件夹规则'})
-    })
+        const lines = (key: List) => value(key).split('\n')
+        if (ip) await api.setTargets(lines('targets'))
+        else if (global) await api.setGlobalRules(lines('excludedProcesses'), lines('excludedFolders'), lines('globalDirectCidrs'))
+        else await api.setProcessRules(lines('processes'), lines('processFolders'))
+        await props.refresh()
+        const remaining = {...drafts}
+        for (const key of lists[o.mode]) delete remaining[key]
+        setDrafts(remaining)
+        setMessage({kind: 'info', text: '已保存' + modes[o.mode] + '规则'})
+    }, false)
 
-    const selectRuleType = (type: 'processes' | 'folders') => {
-        setMessage(null)
-        setRuleType(type)
-    }
+    const hint = hosts ? '每行填写一个 IPv4、IPv6 地址或 CIDR 网段。'
+        : folders ? '每行一个文件夹完整路径，包含所有子文件夹。'
+        : '每行一个进程名或可执行文件完整路径，支持 * 通配符。'
 
     return (
         <div className="page fill">
-            <Card className="fill rules-card" title={ip ? '目标 IP' : '进程规则'} actions={
+            <Card className="fill rules-card" title={global ? '全局规则' : ip ? '目标 IP' : '进程规则'} actions={
                 <div className="segmented compact" role="group" aria-label="代理模式">
-                    <button className={!ip ? 'on' : ''} aria-pressed={!ip} disabled={!idle || working}
-                            onClick={() => run(() => api.setMode('process'))}>进程模式{processRulesDirty && ' *'}</button>
-                    <button className={ip ? 'on' : ''} aria-pressed={ip} disabled={!idle || working}
-                            onClick={() => run(() => api.setMode('ip'))}>IP 模式{ipDirty && ' *'}</button>
+                    {routeModes.map(mode => <button key={mode} className={mode === o.mode ? 'on' : ''}
+                        aria-pressed={mode === o.mode} disabled={locked}
+                        onClick={() => mode !== o.mode && run(() => api.setMode(mode))}>
+                        {modes[mode]}{changed(mode) && ' *'}
+                    </button>)}
                 </div>
             }>
                 <div className="route-choice">
-                    {!ip && (
-                        <div className="segmented compact" role="group" aria-label="进程规则类型">
-                            <button className={!folders ? 'on' : ''} aria-pressed={!folders} disabled={working}
-                                    onClick={() => selectRuleType('processes')}>程序{processesDirty && ' *'}</button>
-                            <button className={folders ? 'on' : ''} aria-pressed={folders} disabled={working}
-                                    onClick={() => selectRuleType('folders')}>文件夹{foldersDirty && ' *'}</button>
-                        </div>
-                    )}
-                    <p className="muted">{ip ? '每行填写一个目标 IPv4、IPv6 或 CIDR 网段。'
-                        : folders ? '每行填写一个文件夹完整路径，代理其中及子文件夹中的程序。'
-                        : '每行填写一个进程名或可执行文件完整路径，支持 * 通配符。'}</p>
+                    {!ip && <div className="segmented compact" role="group" aria-label="规则类型">
+                        {lists[o.mode].map((key, i) => <button key={key} className={active === key ? 'on' : ''}
+                            aria-pressed={active === key} disabled={working} onClick={() => {
+                                setMessage(null)
+                                setTabs({...tabs, [o.mode]: i})
+                            }}>{labels[key]}{dirty(key) && ' *'}</button>)}
+                    </div>}
+                    <p className="muted small">{hint}</p>
                 </div>
                 {message && <Banner kind={message.kind} onClose={() => setMessage(null)}>{message.text}</Banner>}
-                <textarea className="process-input" aria-label={label + '清单'} rows={3} value={text}
-                          onChange={e => setText(e.target.value)}
-                          placeholder={ip ? '203.0.113.10\n203.0.113.0/24' : folders ? 'D:\\Games\\MyGame' : 'Game.exe'}
-                          spellCheck={false} disabled={!idle || working}/>
+                <textarea key={active} className="process-input" aria-label={labels[active] + '清单'} rows={3} value={text}
+                          onChange={e => {setMessage(null); edit(e.target.value)}}
+                          placeholder={hosts ? '203.0.113.10\n203.0.113.0/24' : folders ? 'D:\\Games\\MyGame' : 'Game.exe'}
+                          spellCheck={false} disabled={locked}/>
                 <div className="form-actions">
-                    {!ip && <button onClick={pick} disabled={!idle || working}>{folders ? '选择文件夹…' : '选择程序…'}</button>}
-                    <button className="primary" onClick={save} disabled={!idle || working || !currentDirty}>保存</button>
-                    {currentDirty && <span className="unsaved small" role="status">有未保存修改</span>}
-                    {!idle && <span className="muted small">停止加速后可修改分流规则。</span>}
+                    {!hosts && <button onClick={pick} disabled={locked}>{folders ? '选择文件夹…' : '选择程序…'}</button>}
+                    {!hosts && !folders && <button onClick={() => setDialog('apps')} disabled={locked}>从运行中程序选择…</button>}
+                    {global && hosts && <button onClick={() => setDialog('builtin')}>查看内置局域网段</button>}
+                    <button className="primary" onClick={save} disabled={locked || !changed(o.mode)}>保存</button>
+                    {idle && changed(o.mode) && <span className="unsaved small" role="status">有未保存修改</span>}
+                    {!idle && <span className="muted small">请先停止加速</span>}
+                    {o.lockError && <span className="muted small" title={o.lockError}>分流核心已占用</span>}
+                    {global && <span className="muted small dns-hint">排除程序仍受整机 DNS 防泄露保护</span>}
                 </div>
             </Card>
+            {dialog === 'apps' && idle && <RunningApps draft={text} onClose={() => setDialog(null)} onAdd={add}/>}
+            {dialog === 'builtin' && <Modal title="内置局域网及保留网段（只读）" onClose={() => setDialog(null)}>
+                <div className="builtin-ranges">{o.builtinDirectCidrs.map(cidr => <code key={cidr}>{cidr}</code>)}</div>
+            </Modal>}
         </div>
     )
 }

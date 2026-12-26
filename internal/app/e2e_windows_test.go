@@ -142,13 +142,42 @@ func TestWindowsRoutingE2E(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), port) || ctl.Status().State != StateIdle {
 				t.Fatalf("expected idle after port %s conflict, got %v", port, err)
 			}
-			if port == "34011" && !strings.Contains(err.Error(), "10013") && !strings.Contains(err.Error(), "10048") {
-				t.Fatalf("missing Winsock bind error: %v", err)
-			}
-			if busy := redirector.RelayPortConflicts(); port == "34011" && len(busy) != 0 {
-				t.Fatalf("TCP listener left after UDP rollback: %v", busy)
+			if port == "34011" {
+				if !strings.Contains(err.Error(), "UDP 34011") {
+					t.Fatalf("missing preflight error: %v", err)
+				}
+				if busy := redirector.RelayPortConflicts(); len(busy) != 1 || !strings.Contains(busy[0], "UDP 34011") {
+					t.Fatalf("unexpected relay listeners: %v", busy)
+				}
 			}
 		})
+	}
+	// A program can also grab UDP after preflight. Exercise the real bind
+	// failure and verify that the already-running TCP relay is rolled back.
+	t.Run("global-udp-busy-after-preflight", func(t *testing.T) {
+		if err := ctl.SetMode(store.ModeGlobal); err != nil {
+			t.Fatal(err)
+		}
+		prepare := ctl.deps.PrepareRuntime
+		defer func() { ctl.deps.PrepareRuntime = prepare }()
+		ctl.deps.PrepareRuntime = func() (func(), error) {
+			socket, err := net.ListenPacket("udp4", "127.0.0.1:34011")
+			if err != nil {
+				return nil, err
+			}
+			return func() { socket.Close() }, nil
+		}
+		_, err := ctl.Start()
+		if err == nil || ctl.Status().State != StateIdle || !strings.Contains(err.Error(), "34011") ||
+			(!strings.Contains(err.Error(), "10013") && !strings.Contains(err.Error(), "10048")) {
+			t.Fatalf("missing Winsock bind error: %v", err)
+		}
+		if busy := redirector.RelayPortConflicts(); len(busy) != 0 {
+			t.Fatalf("listeners after rollback: %v", busy)
+		}
+	})
+	if err := ctl.SetMode(store.ModeProcess); err != nil {
+		t.Fatal(err)
 	}
 	// Exercise the normal per-rule FALSE and the narrow TCP port exception.
 	if _, err := ctl.Start(); err != nil {
@@ -384,7 +413,7 @@ func TestMieruUDPWebExit(t *testing.T) {
 	ctl.deps.System = &fakeSystem{elevated: true}
 	ctl.deps.Environment = nil
 	ctl.deps.SystemProxies = nil
-	ctl.deps.StartDNS = nil
+	ctl.deps.StartDNS = fakeDNS
 	ctl.deps.LoadRedirector = func() (Redirector, error) { return newFakeRedirector(), nil }
 	ctl.deps.Checks.ExitIP = func(context.Context, probe.Proxy) (string, error) {
 		return "", errors.New("public exit-IP service unavailable in the local fixture")

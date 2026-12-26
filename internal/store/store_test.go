@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -248,5 +249,51 @@ func TestSystemProxySettings(t *testing.T) {
 	}
 	if saved, err := l.LoadSettings(); err != nil || !saved.SystemProxy {
 		t.Fatal(saved, err)
+	}
+}
+
+func TestGlobalSettingsRoundTrip(t *testing.T) {
+	l := NewLayout(t.TempDir())
+	writeFile(t, l.Settings, []byte(`{"version":3,"mode":"ip","targets":["203.0.113.1"],"processes":["game.exe"],"systemProxy":true}`))
+	s, err := l.LoadSettings()
+	if err != nil || len(s.ExcludedRules()) != 0 || len(s.GlobalDirectCIDRs) != 0 || s.Mode != ModeIP {
+		t.Fatal(s, err)
+	}
+	s.ExcludedProcesses = []string{"tool.exe", "TOOL.exe"}
+	s.ExcludedFolders = []string{"C:/Tools", `c:\tools\`}
+	s.GlobalDirectCIDRs = []string{"10.1.1.1/8", "203.0.113.1/24", "203.0.113.0/24", "2001:db8::1"}
+	for _, mode := range []RouteMode{ModeGlobal, ModeProcess, ModeIP, ModeGlobal} {
+		s.Mode = mode
+		if err := l.SaveSettings(s); err != nil {
+			t.Fatal(err)
+		}
+		s, err = l.LoadSettings()
+		if err != nil || s.Mode != mode || !s.SystemProxy || strings.Join(s.Processes, ";") != "game.exe" || strings.Join(s.Targets, ";") != "203.0.113.1" || strings.Join(s.ExcludedRules(), ";") != `tool.exe;C:\Tools\*` {
+			t.Fatal(s, err)
+		}
+	}
+	hosts, err := s.GlobalDirectHosts()
+	if err != nil || len(strings.Split(hosts, ";")) != 14 || !strings.HasSuffix(hosts, "fc00::/7;fe80::/10;ff00::/8;203.0.113.0-203.0.113.255;2001:db8::1") || strings.Count(hosts, "10.0.0.0-10.255.255.255") != 1 {
+		t.Fatal(hosts, err)
+	}
+}
+
+func TestGlobalRuleLimits(t *testing.T) {
+	for _, s := range []Settings{
+		{ExcludedProcesses: []string{"ANY"}}, {ExcludedProcesses: []string{"*"}}, {ExcludedProcesses: []string{"ok.exe;*"}},
+		{ExcludedFolders: []string{"relative"}}, {GlobalDirectCIDRs: []string{"1.2.3.4/33"}},
+		{ExcludedProcesses: []string{strings.Repeat("a", maxRuleListBytes-1)}, ExcludedFolders: []string{"C:/Apps"}},
+	} {
+		s.Mode = ModeGlobal
+		if err := s.Validate(); err == nil {
+			t.Fatal("invalid exclusions accepted")
+		}
+	}
+	s := DefaultSettings()
+	for i := 0; i < 4096; i++ {
+		s.GlobalDirectCIDRs = append(s.GlobalDirectCIDRs, fmt.Sprintf("2001:db8:1::%x", i+4096))
+	}
+	if _, err := s.GlobalDirectHosts(); err == nil {
+		t.Fatal("oversized hosts accepted")
 	}
 }

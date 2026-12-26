@@ -34,6 +34,10 @@ export function ImportLink(arg1, arg2, arg3) {
   return window['go']['main']['App']['ImportLink'](arg1, arg2, arg3);
 }
 
+export function ListRunningApps() {
+  return window['go']['main']['App']['ListRunningApps']();
+}
+
 export function OpenFolder(arg1) {
   return window['go']['main']['App']['OpenFolder'](arg1);
 }
@@ -48,6 +52,14 @@ export function Overview() {
 
 export function PickConfigFile() {
   return window['go']['main']['App']['PickConfigFile']();
+}
+
+export function PickExcludeFiles() {
+  return window['go']['main']['App']['PickExcludeFiles']();
+}
+
+export function PickExcludeFolder() {
+  return window['go']['main']['App']['PickExcludeFolder']();
 }
 
 export function PickProcessFiles() {
@@ -76,6 +88,10 @@ export function RunningProcesses() {
 
 export function SelectConfig(arg1) {
   return window['go']['main']['App']['SelectConfig'](arg1);
+}
+
+export function SetGlobalRules(arg1, arg2, arg3) {
+  return window['go']['main']['App']['SetGlobalRules'](arg1, arg2, arg3);
 }
 
 export function SetMode(arg1) {

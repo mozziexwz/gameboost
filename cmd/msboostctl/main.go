@@ -40,9 +40,12 @@ func usage() {
   import-link <名称>           从标准输入读取 mierus:// 链接
   import-legacy <旧版文件夹>   从旧 BAT 启动器文件夹导入配置
   use <配置文件名>             选择节点配置
-  mode <process|ip>             选择代理模式
+  mode <process|global|ip>             选择代理模式
   processes <进程名或路径...>  保存加速进程清单
   folders <文件夹路径...>       保存加速文件夹清单
+  exclude <进程名或路径...>    保存全局排除程序
+  exclude-folders <路径...>    保存全局排除文件夹
+  direct <地址或CIDR...>       保存全局自定义直连网段
   ips <地址或CIDR...>           保存目标 IP 清单
   transport <tcp|udp>          连接方式；配置里没有 UDP 时总是 TCP
   check                        检测出口 IPv4、入口延迟和代理目标延迟
@@ -112,7 +115,7 @@ func setup(fs *flag.FlagSet, args []string) (*env, []string, error) {
 func run(cmd string, args []string) error {
 	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	switch cmd {
-	case "status", "configs", "import", "import-link", "import-legacy", "use", "mode", "processes", "folders", "ips", "transport", "check", "run", "clean":
+	case "status", "configs", "import", "import-link", "import-legacy", "use", "mode", "processes", "folders", "ips", "exclude", "exclude-folders", "direct", "transport", "check", "run", "clean":
 	default:
 		usage()
 		return fmt.Errorf("未知命令 %q", cmd)
@@ -124,6 +127,14 @@ func run(cmd string, args []string) error {
 		return err
 	}
 	defer e.stop()
+	switch cmd {
+	case "mode", "processes", "folders", "ips", "exclude", "exclude-folders", "direct":
+		release, err := winsys.AcquireInstance(instanceName)
+		if err != nil {
+			return fmt.Errorf("请先停止加速并退出正在使用分流核心的程序：%w", err)
+		}
+		defer release()
+	}
 
 	switch cmd {
 	case "status":
@@ -168,11 +179,22 @@ func run(cmd string, args []string) error {
 		return e.ctl.SetProcesses(rest)
 	case "folders":
 		return e.ctl.SetProcessFolders(rest)
+	case "exclude", "exclude-folders", "direct":
+		s := e.ctl.Settings()
+		switch cmd {
+		case "exclude":
+			s.ExcludedProcesses = rest
+		case "exclude-folders":
+			s.ExcludedFolders = rest
+		case "direct":
+			s.GlobalDirectCIDRs = rest
+		}
+		return e.ctl.SetGlobalRules(s.ExcludedProcesses, s.ExcludedFolders, s.GlobalDirectCIDRs)
 	case "ips":
 		return e.ctl.SetTargets(rest)
 	case "mode":
 		if len(rest) != 1 {
-			return errors.New("用法：msboostctl mode <process|ip>")
+			return errors.New("用法：msboostctl mode <process|global|ip>")
 		}
 		return e.ctl.SetMode(store.RouteMode(rest[0]))
 	case "transport":
@@ -222,6 +244,10 @@ func cmdStatus(e *env) error {
 	fmt.Printf("加速进程：%s\n", orNone(strings.Join(s.Processes, "、")))
 	fmt.Printf("加速文件夹：%s\n", orNone(strings.Join(s.ProcessFolders, "、")))
 	fmt.Printf("目标 IP：%s\n", orNone(strings.Join(s.Targets, "、")))
+	fmt.Printf("全局排除程序：%s\n", orNone(strings.Join(s.ExcludedProcesses, "、")))
+	fmt.Printf("全局排除文件夹：%s\n", orNone(strings.Join(s.ExcludedFolders, "、")))
+	fmt.Printf("自定义直连网段：%s\n", orNone(strings.Join(s.GlobalDirectCIDRs, "、")))
+	fmt.Printf("内置直连网段：%s\n", strings.Join(store.BuiltinDirectCIDRs(), "、"))
 	fmt.Printf("出口检测目标：%s\n", app.ExitTargetURL)
 	transport := "TCP"
 	if s.Transport == "udp" {

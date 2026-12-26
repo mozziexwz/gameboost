@@ -42,6 +42,12 @@ type ProcessRulesDTO struct {
 	ProcessFolders []string `json:"processFolders"`
 }
 
+type GlobalRulesDTO struct {
+	ExcludedProcesses []string `json:"excludedProcesses"`
+	ExcludedFolders   []string `json:"excludedFolders"`
+	GlobalDirectCIDRs []string `json:"globalDirectCidrs"`
+}
+
 type ConflictDTO struct {
 	Message  string `json:"message"`
 	Blocking bool   `json:"blocking"`
@@ -49,21 +55,25 @@ type ConflictDTO struct {
 }
 
 type OverviewDTO struct {
-	SystemProxy    bool          `json:"systemProxy"`
-	Status         StatusDTO     `json:"status"`
-	Configs        []ConfigDTO   `json:"configs"`
-	Mode           string        `json:"mode"`
-	Processes      []string      `json:"processes"`
-	ProcessFolders []string      `json:"processFolders"`
-	Targets        []string      `json:"targets"`
-	ExitTarget     string        `json:"exitTarget"`
-	Transport      string        `json:"transport"` // the user's choice: tcp | udp
-	Elevated       bool          `json:"elevated"`
-	Conflicts      []ConflictDTO `json:"conflicts"`
-	LockError      string        `json:"lockError"`
-	SettingsError  string        `json:"settingsError"`
-	DataDir        string        `json:"dataDir"`
-	Version        string        `json:"version"`
+	SystemProxy        bool          `json:"systemProxy"`
+	Status             StatusDTO     `json:"status"`
+	Configs            []ConfigDTO   `json:"configs"`
+	Mode               string        `json:"mode"`
+	Processes          []string      `json:"processes"`
+	ProcessFolders     []string      `json:"processFolders"`
+	Targets            []string      `json:"targets"`
+	ExcludedProcesses  []string      `json:"excludedProcesses"`
+	ExcludedFolders    []string      `json:"excludedFolders"`
+	GlobalDirectCIDRs  []string      `json:"globalDirectCidrs"`
+	BuiltinDirectCIDRs []string      `json:"builtinDirectCidrs"`
+	ExitTarget         string        `json:"exitTarget"`
+	Transport          string        `json:"transport"` // the user's choice: tcp | udp
+	Elevated           bool          `json:"elevated"`
+	Conflicts          []ConflictDTO `json:"conflicts"`
+	LockError          string        `json:"lockError"`
+	SettingsError      string        `json:"settingsError"`
+	DataDir            string        `json:"dataDir"`
+	Version            string        `json:"version"`
 }
 
 type ResultDTO struct {

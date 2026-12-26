@@ -192,3 +192,29 @@ func TestForTransportKeepsOneTransport(t *testing.T) {
 		t.Fatal("UDP was taken from a configuration without a UDP binding")
 	}
 }
+
+func TestNodeDNSBypassAllCandidatesAndProtocols(t *testing.T) {
+	cfg, err := ParseConfig(loadExample(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Profile.GetServers()[0].PortBindings = []*appctlpb.PortBinding{
+		{Port: proto.Int32(443), Protocol: appctlpb.TransportProtocol_TCP.Enum()},
+		{Port: proto.Int32(853), Protocol: appctlpb.TransportProtocol_UDP.Enum()},
+	}
+	lookup := func(context.Context, string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("192.0.2.15"), net.ParseIP("2606:4700::1")}, nil
+	}
+	node, err := prepareNode(context.Background(), cfg.Profile, lookup, func(context.Context, net.IP) bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(node.flows) != 4 {
+		t.Fatal(node.flows)
+	}
+	for i, want := range []string{"192.0.2.15:443", "[2606:4700::1]:443", "192.0.2.15:853", "[2606:4700::1]:853"} {
+		if f := node.flows[i]; f.Endpoint.String() != want || f.UDP != (i >= 2) {
+			t.Fatal(node.flows)
+		}
+	}
+}

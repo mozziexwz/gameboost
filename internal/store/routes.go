@@ -13,14 +13,31 @@ type RouteMode string
 
 const (
 	ModeProcess RouteMode = "process"
+	ModeGlobal  RouteMode = "global"
 	ModeIP      RouteMode = "ip"
 )
 
 const maxRuleListBytes = 65536 // ProxyBridge MAX_LIST_SIZE, including the trailing NUL.
 
+func BuiltinDirectCIDRs() []string {
+	return []string{
+		"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+		"169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4",
+		"240.0.0.0/4", "fc00::/7", "fe80::/10", "ff00::/8",
+	}
+}
+
+func (s Settings) GlobalDirectHosts() (string, error) {
+	_, hosts, err := parseTargets(append(BuiltinDirectCIDRs(), s.GlobalDirectCIDRs...))
+	return hosts, err
+}
+
 // RouteRule returns the active, validated route as ProxyBridge list fields.
 // An empty active list is handled by the controller before adding a rule.
 func (s Settings) RouteRule() (processes, hosts string) {
+	if s.Mode == ModeGlobal {
+		return "*", "*"
+	}
 	if s.Mode == ModeIP {
 		_, hosts, _ = parseTargets(s.Targets)
 		return "*", hosts
@@ -31,9 +48,17 @@ func (s Settings) RouteRule() (processes, hosts string) {
 // ProcessRules returns the executable rules and the recursive image-path
 // patterns for the configured folders. ProxyBridge's * spans separators.
 func (s Settings) ProcessRules() []string {
-	rules := make([]string, 0, len(s.Processes)+len(s.ProcessFolders))
-	rules = append(rules, s.Processes...)
-	for _, folder := range s.ProcessFolders {
+	return processRules(s.Processes, s.ProcessFolders)
+}
+
+func (s Settings) ExcludedRules() []string {
+	return processRules(s.ExcludedProcesses, s.ExcludedFolders)
+}
+
+func processRules(names, folders []string) []string {
+	rules := make([]string, 0, len(names)+len(folders))
+	rules = append(rules, names...)
+	for _, folder := range folders {
 		rules = append(rules, strings.TrimRight(folder, `\`)+`\*`)
 	}
 	return rules
@@ -128,4 +153,18 @@ func ipRule(value string) (display, pattern string, err error) {
 	var end [4]byte
 	binary.BigEndian.PutUint32(end[:], last)
 	return prefix.String(), addr.String() + "-" + netip.AddrFrom4(end).String(), nil
+}
+
+func NormalizeProcesses(names []string) []string {
+	processes := make([]string, 0, len(names))
+	seen := make(map[string]bool)
+	for _, name := range names {
+		name = strings.ReplaceAll(strings.TrimSpace(name), "/", "\\")
+		key := strings.ToLower(name)
+		if name != "" && !seen[key] {
+			processes = append(processes, name)
+			seen[key] = true
+		}
+	}
+	return processes
 }

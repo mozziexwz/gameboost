@@ -1,5 +1,5 @@
 import {Children, isValidElement, ReactNode, useLayoutEffect, useRef, useState} from 'react'
-import {api, errorText, Overview, RouteMode, Transport} from '../api'
+import {api, errorText, modes, Overview, routeModes, RouteMode, Transport} from '../api'
 import {Banner, Modal, Spinner} from '../components'
 import {canCheck, CheckState, checkLabel, shortResult} from './Check'
 
@@ -88,8 +88,12 @@ export function Home(props: {
     const current = validConfigs.find(c => c.current)
     const configLocked = st.state !== 'idle' || props.check.running
     const checkingTitle = props.check.running ? '出口检测中不能切换，请稍候' : undefined
+    const global = o.mode === 'global'
+    const exclusions = o.excludedProcesses.length + o.excludedFolders.length
     const routeCount = o.mode === 'ip' ? (o.targets ?? []).length : (o.processes ?? []).length + (o.processFolders ?? []).length
-    const canStart = !busy && !switching && !props.check.running && o.elevated && !o.lockError && !!current && (routeCount > 0 || o.systemProxy) && blocking.length === 0
+    const proxyHint = global ? '全局模式已接管未排除程序，系统代理开关停用。切回进程或 IP 模式会恢复原先的开关设置。'
+        : running && !routeCount ? '当前仅使用系统代理，请直接停止加速' : '让遵循 Windows 系统代理的应用也通过当前节点连接'
+    const canStart = !busy && !switching && !props.check.running && o.elevated && !o.lockError && !!current && (global || routeCount > 0 || o.systemProxy) && blocking.length === 0
     // Only a node that serves UDP offers the choice. While accelerating the
     // control shows what is in use, which is TCP after a UDP fallback.
     const shownTransport = st.state === 'idle' || !st.transport ? o.transport : st.transport
@@ -111,12 +115,13 @@ export function Home(props: {
         setError('')
         try {
             if (running) {
-                const processes = await api.runningProcesses()
-                if (o.mode === 'ip' || processes.length > 0) {
+                const processes = o.mode === 'process' ? await api.runningProcesses() : []
+                if (o.mode !== 'process' || processes.length > 0) {
                     const note = processes.length ? `正在运行 ${processes.join('、')}。` : ''
                     if (!await props.confirm('停止加速', note + '停止加速会断开代理连接。确定停止吗？', '停止加速', true)) return
                 }
                 await api.stop()
+                setWarnings([])
             } else {
                 setWarnings(await api.start())
             }
@@ -148,6 +153,7 @@ export function Home(props: {
     }
 
     const chooseMode = async (mode: RouteMode) => {
+        setSwitching(true)
         setError('')
         try {
             await api.setMode(mode)
@@ -155,6 +161,7 @@ export function Home(props: {
             setError(errorText(e))
         }
         await props.refresh()
+        setSwitching(false)
     }
 
     const fixConflict = async (fix: string) => {
@@ -182,7 +189,10 @@ export function Home(props: {
         return {label: action.label, onClick: () => fixConflict(fix), busy: !!fixing}
     }
 
-    const note = running ? [
+    const note = global ? '局域网直连，排除程序仍受整机 DNS 防泄露保护' +
+        (!current ? ' · 请先选择节点配置' : running && st.transport ? ' · ' + st.transport.toUpperCase() : '') +
+        (running && st.systemProxy?.length ? ' · 已接管第三方代理' : '')
+        : running ? [
             routeCount === 0 ? '仅系统代理' : '',
             st.transport ? `经 ${st.transport.toUpperCase()} 连接节点` : '',
             st.systemProxy && st.systemProxy.length > 0
@@ -245,16 +255,19 @@ export function Home(props: {
                     <span className="line-label">代理模式</span>
                     <div className="route-choice">
                         <div className="segmented compact" role="group" aria-label="代理模式">
-                            <button className={o.mode === 'process' ? 'on' : ''} aria-pressed={o.mode === 'process'}
-                                    disabled={st.state !== 'idle'} onClick={() => chooseMode('process')}>进程模式</button>
-                            <button className={o.mode === 'ip' ? 'on' : ''} aria-pressed={o.mode === 'ip'}
-                                    disabled={st.state !== 'idle'} onClick={() => chooseMode('ip')}>IP 模式</button>
+                            {routeModes.map(mode => <button key={mode} className={o.mode === mode ? 'on' : ''}
+                                aria-pressed={o.mode === mode} disabled={st.state !== 'idle' || switching || !!o.lockError}
+                                onClick={() => mode !== o.mode && chooseMode(mode)}>{modes[mode]}</button>)}
                         </div>
-                        <span className="muted small">已配置 {routeCount} 项</span>
-                        <button className="proxy-switch" role="switch" aria-checked={o.systemProxy}
-                                disabled={busy || switching || !!o.lockError || (!running && props.check.running)}
-                                title={running && !routeCount ? '当前仅使用系统代理，请直接停止加速' : '让遵循 Windows 系统代理的应用也通过当前节点连接'}
-                                onClick={toggleProxy}>系统代理</button>
+                        <span className="muted small">{global
+                            ? exclusions ? '已排除 ' + exclusions + ' 项' : '不排除（全部代理）'
+                            : '已配置 ' + routeCount + ' 项'}</span>
+                        <span title={proxyHint}>
+                            <button className="proxy-switch" role="switch" aria-checked={!global && o.systemProxy}
+                                    disabled={global || busy || switching || !!o.lockError || (!running && props.check.running)}
+                                    title={proxyHint} onClick={toggleProxy}>系统代理</button>
+                            {global && <span className="muted small">全局停用</span>}
+                        </span>
                         {st.localProxy && <code className="proxy-address">{st.localProxy}</code>}
                     </div>
                     <button className="link" onClick={props.goRules}>管理</button>
@@ -272,7 +285,7 @@ export function Home(props: {
             <section className="home-foot">
                 <div className="state-block">
                     <div className={'state-title ' + st.state}><span className="dot"/>{stateText[st.state]}</div>
-                    {note && <div className="state-note" title={note}>{note}</div>}
+                    {note && <div className={global ? 'state-note global-note' : 'state-note'} title={note}>{note}</div>}
                 </div>
                 <button className={'hero-button ' + (running ? 'stop' : 'start')} disabled={running ? busy || switching : !canStart} onClick={toggle}>
                     {busy && <Spinner/>}

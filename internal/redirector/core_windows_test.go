@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 // coreDLL locates a ProxyBridgeCore.dll for the ABI test: MSBOOST_CORE_DLL,
@@ -194,4 +195,22 @@ func TestServiceUnloading(t *testing.T) {
 	if ServiceUnloading("EventLog") { // always running
 		t.Fatal("a running service is not unloading")
 	}
+}
+
+func TestIPv6StartupLog(t *testing.T) {
+	core := &Core{procs: map[string]uintptr{"Start": syscall.NewCallback(func() uintptr { return 1 })}}
+	for _, line := range []string{"IPv6 listen failed (10048)", "IPv6 UDP relay unavailable (10013)"} {
+		if !core.Start() || core.IPv6RelayFailed() {
+			t.Fatal("stale relay failure")
+		}
+		msg, err := cString(line)
+		if err != nil {
+			t.Fatal(err)
+		}
+		syscall.SyscallN(logCallback, uintptr(unsafe.Pointer(msg)))
+		if !core.IPv6RelayFailed() {
+			t.Fatal(line)
+		}
+	}
+	core.Start()
 }

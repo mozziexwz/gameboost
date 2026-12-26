@@ -73,13 +73,16 @@ const settingsVersion = 3
 
 // Settings is persisted in settings.json.
 type Settings struct {
-	SystemProxy    bool      `json:"systemProxy,omitempty"`
-	Version        int       `json:"version"`
-	CurrentConfig  string    `json:"currentConfig"`
-	Mode           RouteMode `json:"mode"`
-	Processes      []string  `json:"processes"`
-	ProcessFolders []string  `json:"processFolders"`
-	Targets        []string  `json:"targets"`
+	SystemProxy       bool      `json:"systemProxy,omitempty"`
+	Version           int       `json:"version"`
+	CurrentConfig     string    `json:"currentConfig"`
+	Mode              RouteMode `json:"mode"`
+	Processes         []string  `json:"processes"`
+	ProcessFolders    []string  `json:"processFolders"`
+	Targets           []string  `json:"targets"`
+	ExcludedProcesses []string  `json:"excludedProcesses,omitempty"`
+	ExcludedFolders   []string  `json:"excludedFolders,omitempty"`
+	GlobalDirectCIDRs []string  `json:"globalDirectCidrs,omitempty"`
 	// Transport is the user's choice, engine.TransportTCP or TransportUDP;
 	// empty means TCP. UDP applies only to a configuration with a UDP binding.
 	Transport string `json:"transport,omitempty"`
@@ -98,20 +101,16 @@ func DefaultSettings() Settings {
 
 // Validate checks values a user can edit.
 func (s Settings) Validate() error {
-	for _, name := range s.Processes {
-		if err := profiles.ValidateProcessName(name); err != nil {
-			return err
-		}
-	}
-	folders, err := NormalizeProcessFolders(s.ProcessFolders)
-	if err != nil {
+	if err := validatePrograms(s.Processes, s.ProcessFolders); err != nil {
 		return err
 	}
-	s.ProcessFolders = folders
-	if len(strings.Join(s.ProcessRules(), ";")) >= maxRuleListBytes {
-		return errors.New("加速进程和文件夹清单过长，请缩短路径或减少条目")
+	if err := validatePrograms(s.ExcludedProcesses, s.ExcludedFolders); err != nil {
+		return fmt.Errorf("全局排除清单：%w", err)
 	}
-	if s.Mode != ModeProcess && s.Mode != ModeIP {
+	if _, err := s.GlobalDirectHosts(); err != nil {
+		return fmt.Errorf("全局直连网段：%w", err)
+	}
+	if s.Mode != ModeProcess && s.Mode != ModeGlobal && s.Mode != ModeIP {
 		return fmt.Errorf("未知的代理模式：%q", s.Mode)
 	}
 	if _, _, err := parseTargets(s.Targets); err != nil {
@@ -128,6 +127,29 @@ func (s Settings) Validate() error {
 		return fmt.Errorf("未知的连接方式：%q", s.Transport)
 	}
 	return nil
+}
+
+func validatePrograms(names, paths []string) error {
+	for _, name := range names {
+		if err := profiles.ValidateProcessName(name); err != nil {
+			return err
+		}
+	}
+	folders, err := NormalizeProcessFolders(paths)
+	if err != nil {
+		return err
+	}
+	if len(strings.Join(processRules(names, folders), ";")) >= maxRuleListBytes {
+		return errors.New("进程和文件夹清单过长，请缩短路径或减少条目")
+	}
+	return nil
+}
+
+func (s *Settings) normalizeLists() {
+	s.ProcessFolders, _ = NormalizeProcessFolders(s.ProcessFolders)
+	s.ExcludedProcesses = NormalizeProcesses(s.ExcludedProcesses)
+	s.ExcludedFolders, _ = NormalizeProcessFolders(s.ExcludedFolders)
+	s.GlobalDirectCIDRs, _ = NormalizeTargets(s.GlobalDirectCIDRs)
 }
 
 // LoadSettings reads settings.json. A missing file yields the defaults; an
@@ -152,7 +174,7 @@ func (l Layout) LoadSettings() (Settings, error) {
 	if err := s.Validate(); err != nil {
 		return defaults, fmt.Errorf("设置无效，已使用默认设置：%w", err)
 	}
-	s.ProcessFolders, _ = NormalizeProcessFolders(s.ProcessFolders)
+	s.normalizeLists()
 	s.Version = settingsVersion
 	return s, nil
 }
@@ -162,7 +184,7 @@ func (l Layout) SaveSettings(s Settings) error {
 	if err := s.Validate(); err != nil {
 		return err
 	}
-	s.ProcessFolders, _ = NormalizeProcessFolders(s.ProcessFolders)
+	s.normalizeLists()
 	s.Targets, _ = NormalizeTargets(s.Targets)
 	s.Version = settingsVersion
 	b, err := json.MarshalIndent(s, "", "  ")

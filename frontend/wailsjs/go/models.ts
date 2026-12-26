@@ -175,6 +175,22 @@ export namespace main {
 	        this.fix = source["fix"];
 	    }
 	}
+	export class GlobalRulesDTO {
+	    excludedProcesses: string[];
+	    excludedFolders: string[];
+	    globalDirectCidrs: string[];
+
+	    static createFrom(source: any = {}) {
+	        return new GlobalRulesDTO(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.excludedProcesses = source["excludedProcesses"];
+	        this.excludedFolders = source["excludedFolders"];
+	        this.globalDirectCidrs = source["globalDirectCidrs"];
+	    }
+	}
 	export class ImportResultDTO {
 	    name: string;
 	    exists: boolean;
@@ -248,6 +264,10 @@ export namespace main {
 	    processes: string[];
 	    processFolders: string[];
 	    targets: string[];
+	    excludedProcesses: string[];
+	    excludedFolders: string[];
+	    globalDirectCidrs: string[];
+	    builtinDirectCidrs: string[];
 	    exitTarget: string;
 	    transport: string;
 	    elevated: boolean;
@@ -270,6 +290,10 @@ export namespace main {
 	        this.processes = source["processes"];
 	        this.processFolders = source["processFolders"];
 	        this.targets = source["targets"];
+	        this.excludedProcesses = source["excludedProcesses"];
+	        this.excludedFolders = source["excludedFolders"];
+	        this.globalDirectCidrs = source["globalDirectCidrs"];
+	        this.builtinDirectCidrs = source["builtinDirectCidrs"];
 	        this.exitTarget = source["exitTarget"];
 	        this.transport = source["transport"];
 	        this.elevated = source["elevated"];
@@ -313,6 +337,29 @@ export namespace main {
 	    }
 	}
 	
+
+}
+
+export namespace winsys {
+
+	export class RunningApp {
+	    name: string;
+	    path: string;
+	    self: boolean;
+	    readablePath: boolean;
+
+	    static createFrom(source: any = {}) {
+	        return new RunningApp(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.name = source["name"];
+	        this.path = source["path"];
+	        this.self = source["self"];
+	        this.readablePath = source["readablePath"];
+	    }
+	}
 
 }
 

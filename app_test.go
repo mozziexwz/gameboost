@@ -87,3 +87,26 @@ func TestSystemProxyOverview(t *testing.T) {
 		t.Fatal(o)
 	}
 }
+
+func TestGlobalOverview(t *testing.T) {
+	layout := store.NewLayout(t.TempDir())
+	a := &App{layout: layout, ctl: app.New(app.Deps{Layout: layout, System: overviewSystem{}})}
+	if err := a.SetSystemProxy(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.SetMode("global"); err != nil {
+		t.Fatal(err)
+	}
+	if o := a.Overview(); o.SystemProxy || o.Mode != "global" || len(o.BuiltinDirectCIDRs) != 12 || o.ExcludedProcesses == nil || o.GlobalDirectCIDRs == nil || o.ExcludedFolders == nil {
+		t.Fatal(o)
+	}
+	if _, err := a.SetGlobalRules([]string{"demo.exe"}, []string{"C:/Game"}, []string{"203.0.113.1/24"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.SetMode("ip"); err != nil {
+		t.Fatal(err)
+	}
+	if o := a.Overview(); !o.SystemProxy || o.ExcludedProcesses[0] != "demo.exe" || o.GlobalDirectCIDRs[0] != "203.0.113.0/24" {
+		t.Fatal(o)
+	}
+}

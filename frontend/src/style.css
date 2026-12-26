@@ -741,14 +741,16 @@ dl.check .target {
 }
 
 .rules-card .banner {
-    min-height: 0;
+    min-height: 30px;
+    max-height: 52px;
+    padding-block: 4px;
     overflow: auto;
 }
 
 .process-input {
     width: 100%;
     flex: 1;
-    min-height: 76px;
+    min-height: 40px;
     resize: none;
     font-family: Consolas, "Cascadia Mono", monospace;
 }
@@ -795,6 +797,86 @@ dl.check .target {
     align-items: center;
     gap: 10px;
 }
+
+.global-note {
+    color: var(--sub);
+    font-size: 12px;
+}
+
+.rules-card .form-actions {
+    column-gap: 6px;
+}
+
+.dns-hint, .app-search .muted {
+    margin-left: auto;
+}
+
+.builtin-ranges {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    user-select: text;
+    gap: 3px;
+}
+
+dialog.app-picker {
+    width: min(692px, calc(100vw - 24px));
+    max-height: calc(100vh - 16px);
+    color: var(--ink);
+    border: 0;
+    padding: 12px 14px;
+}
+
+.app-picker::backdrop {
+    background: rgba(29, 24, 20, .36);
+}
+
+.app-search, .app-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.app-search input {
+    width: 310px;
+}
+
+.app-list {
+    height: 145px;
+    min-height: 0;
+    overflow: auto;
+    margin-top: 8px;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    font-size: 12px;
+    user-select: text;
+}
+
+.app-row {
+    min-height: 32px;
+    padding: 4px 8px;
+    cursor: pointer;
+}
+
+.app-row + .app-row { border-top: 1px solid var(--soft); }
+.app-row:hover { background: var(--soft); }
+.app-row:has(:checked) { background: var(--pale); }
+.app-row.unavailable { color: var(--sub); cursor: default; }
+
+.app-row input {
+    min-height: 0;
+    accent-color: var(--orange-dark);
+}
+
+.app-row strong, .app-row .muted {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.app-row strong { flex: 0 0 156px; }
+.app-row .muted { flex: 1; }
+.app-picker .modal-actions { align-items: center; margin-top: 8px; }
+.app-picker .modal-actions span { margin-right: auto; }
 
 /* ---- logs ---- */
 

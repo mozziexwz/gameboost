@@ -95,3 +95,17 @@ func TestCollectOnThisComputer(t *testing.T) {
 		}
 	}
 }
+
+func TestPublicIPv6(t *testing.T) {
+	for _, tc := range []struct {
+		ip   string
+		want bool
+	}{
+		{"127.0.0.1", false}, {"192.0.2.1", false}, {"::1", false}, {"fe80::1", false}, {"fc00::1", false}, {"2606:4700::1", true},
+	} {
+		s := Snapshot{Adapters: []Adapter{{Addresses: []net.IP{net.ParseIP(tc.ip)}}}}
+		if s.HasPublicIPv6() != tc.want {
+			t.Error(tc.ip)
+		}
+	}
+}

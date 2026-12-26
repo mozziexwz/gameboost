@@ -6,11 +6,13 @@ import (
 	"fyne.io/systray"
 
 	"github.com/mozziexwz/gameboost/internal/app"
+	"github.com/mozziexwz/gameboost/internal/store"
 )
 
 type trayActions struct {
 	show, toggle, quit, proxy func()
 	proxyEnabled              bool
+	mode                      store.RouteMode
 }
 
 // trayIcons are .ico files; the running one marks active acceleration.
@@ -43,7 +45,10 @@ func (t *tray) build(actions trayActions) {
 	systray.SetOnTapped(actions.show) // left click opens the window
 	show := systray.AddMenuItem("显示主窗口", "")
 	t.toggle = systray.AddMenuItem("开始加速", "")
-	t.proxy = systray.AddMenuItemCheckbox("系统代理", "同时为遵循 Windows 系统代理的应用加速", actions.proxyEnabled)
+	t.proxy = systray.AddMenuItemCheckbox("系统代理", "同时为遵循 Windows 系统代理的应用加速", actions.mode != store.ModeGlobal && actions.proxyEnabled)
+	if actions.mode == store.ModeGlobal {
+		t.proxy.Disable()
+	}
 	systray.AddSeparator()
 	quit := systray.AddMenuItem("退出", "")
 	close(t.ready)
@@ -65,18 +70,18 @@ func (t *tray) build(actions trayActions) {
 }
 
 // setState updates the menu and tooltip to match the acceleration state.
-func (t *tray) setState(state app.State, enabled bool) {
+func (t *tray) setState(state app.State, mode store.RouteMode, enabled bool) {
 	select {
 	case <-t.ready:
 	default:
 		return // tray failed to start or is not ready; never block the caller
 	}
-	if enabled {
+	if mode != store.ModeGlobal && enabled {
 		t.proxy.Check()
 	} else {
 		t.proxy.Uncheck()
 	}
-	if state == app.StateStarting || state == app.StateStopping {
+	if mode == store.ModeGlobal || state == app.StateStarting || state == app.StateStopping {
 		t.proxy.Disable()
 	} else {
 		t.proxy.Enable()

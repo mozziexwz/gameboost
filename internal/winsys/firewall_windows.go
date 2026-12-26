@@ -213,10 +213,24 @@ func validateFirewallRule(exePath, name string) error {
 // listen on external interfaces. onInactive reports when MpsSvc is stopped or
 // absent and no rule is needed.
 func EnsureFirewallRule(exePath, name string, onInactive func()) error {
-	return ensureFirewallRule(exePath, name, onInactive, redirector.ServiceState)
+	return ensureFirewallRule(exePath, name, onInactive, false, redirector.ServiceState, runFirewallNetsh)
 }
 
-func ensureFirewallRule(exePath, name string, onInactive func(), serviceState func(string) (string, error)) error {
+// PrepareFirewallRule returns cleanup only for a newly added allow rule.
+// Keep pre-existing valid rules. Record the add before verification can fail.
+func PrepareFirewallRule(exePath, name string, preserveExisting bool, onInactive func()) (rollback func() error, err error) {
+	run := func(args ...string) (string, error) {
+		out, err := runFirewallNetsh(args...)
+		if args[0] == "add" && err == nil {
+			rollback = func() error { _, err := DeleteFirewallRule(exePath, name); return err }
+		}
+		return out, err
+	}
+	err = ensureFirewallRule(exePath, name, onInactive, preserveExisting, redirector.ServiceState, run)
+	return rollback, err
+}
+
+func ensureFirewallRule(exePath, name string, onInactive func(), preserveExisting bool, serviceState func(string) (string, error), run func(...string) (string, error)) error {
 	if firewallInactive(serviceState) {
 		if onInactive != nil {
 			onInactive()
@@ -226,7 +240,7 @@ func ensureFirewallRule(exePath, name string, onInactive func(), serviceState fu
 	if err := validateFirewallRule(exePath, name); err != nil {
 		return err
 	}
-	err := repairRelayRule(name, exePath, relayFirewallRuleState, runFirewallNetsh)
+	err := repairRelayRule(name, exePath, preserveExisting, relayFirewallRuleState, run)
 	if err != nil && firewallInactive(serviceState) {
 		if onInactive != nil {
 			onInactive()
@@ -247,12 +261,17 @@ func deleteInboundArgs(name, exePath string) []string {
 	return []string{"delete", "rule", "name=" + name, "dir=in", "program=" + exePath}
 }
 
-func repairRelayRule(name, exePath string, read func(string, string) (relayFirewallRules, error), run func(...string) (string, error)) error {
+func repairRelayRule(name, exePath string, preserveExisting bool, read func(string, string) (relayFirewallRules, error), run func(...string) (string, error)) error {
 	state, err := read(name, exePath)
 	if err != nil {
 		return err
 	}
 	if len(state.staleApps) > 0 {
+		// A netsh delete can also remove a valid duplicate. That change
+		// cannot be reversed if a later global startup step fails.
+		if preserveExisting {
+			return errors.New("全局模式无法安全替换已有的失效防火墙规则，请先检查 GAMEBOOST 的中继规则或清理残留")
+		}
 		var deleteErr error
 		for _, app := range state.staleApps {
 			if out, err := run(deleteInboundArgs(name, app)...); err != nil && deleteErr == nil {

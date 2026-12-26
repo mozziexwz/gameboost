@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"unsafe"
@@ -217,6 +218,7 @@ func (c *Core) SetTrafficLoggingEnabled(enable bool) {
 
 // Start begins interception once the required relays are ready.
 func (c *Core) Start() bool {
+	ipv6RelayFailed.Store(false)
 	return int32(c.call("Start")) != 0
 }
 
@@ -265,14 +267,20 @@ type Connection struct {
 }
 
 var (
-	logQueue    = make(chan string, 2048)
-	connQueue   = make(chan Connection, 2048)
-	logDropped  atomic.Uint64
-	connDropped atomic.Uint64
+	ipv6RelayFailed atomic.Bool
+	logQueue        = make(chan string, 2048)
+	connQueue       = make(chan Connection, 2048)
+	logDropped      atomic.Uint64
+	connDropped     atomic.Uint64
 
 	logCallback = windows.NewCallback(func(msg *byte) uintptr {
+		line := windows.BytePtrToString(msg)
+		// The relay logs before signaling readiness. Don't race the log consumer.
+		if strings.Contains(line, "IPv6 listen failed") || strings.Contains(line, "IPv6 UDP relay unavailable") {
+			ipv6RelayFailed.Store(true)
+		}
 		select {
-		case logQueue <- windows.BytePtrToString(msg):
+		case logQueue <- line:
 		default:
 			logDropped.Add(1)
 		}
@@ -313,6 +321,8 @@ func (c *Core) EnableConnections(on bool) {
 		c.call("SetConnectionCallback", 0)
 	}
 }
+
+func (c *Core) IPv6RelayFailed() bool { return ipv6RelayFailed.Load() }
 
 // Logs delivers queued log lines.
 func Logs() <-chan string { return logQueue }

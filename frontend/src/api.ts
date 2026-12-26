@@ -7,7 +7,10 @@ export type State = 'idle' | 'starting' | 'running' | 'stopping'
 
 // How the core reaches the node. UDP needs a configuration with a UDP binding.
 export type Transport = 'tcp' | 'udp'
-export type RouteMode = 'process' | 'ip'
+export type RouteMode = 'process' | 'global' | 'ip'
+
+export const modes = {process: '进程模式', global: '全局模式', ip: 'IP 模式'} as const
+export const routeModes = Object.keys(modes) as RouteMode[]
 
 export interface Status {
     state: State
@@ -47,6 +50,10 @@ export interface Overview {
     processes: string[]
     processFolders: string[]
     targets: string[]
+    excludedProcesses: string[]
+    excludedFolders: string[]
+    globalDirectCidrs: string[]
+    builtinDirectCidrs: string[]
     exitTarget: string
     transport: Transport // the user's choice
     elevated: boolean
@@ -113,11 +120,17 @@ const plain = <T>(v: unknown) => v as T
 export const api = {
     overview: async (): Promise<Overview> => {
         const o = plain<Overview>(await Go.Overview())
-        return {...o, processes: o.processes ?? [], processFolders: o.processFolders ?? [], targets: o.targets ?? []}
+        return {...o, processes: o.processes ?? [], processFolders: o.processFolders ?? [], targets: o.targets ?? [],
+            excludedProcesses: o.excludedProcesses ?? [], excludedFolders: o.excludedFolders ?? [],
+            globalDirectCidrs: o.globalDirectCidrs ?? [], builtinDirectCidrs: o.builtinDirectCidrs ?? []}
     },
     start: async () => (await Go.Start()) ?? [],
     stop: () => Go.Stop(),
     runningProcesses: async () => (await Go.RunningProcesses()) ?? [],
+    listRunningApps: async () => (await Go.ListRunningApps()) ?? [],
+    pickExcludeFiles: async () => (await Go.PickExcludeFiles()) ?? [],
+    pickExcludeFolder: () => Go.PickExcludeFolder(),
+    setGlobalRules: Go.SetGlobalRules,
     pickProcessFiles: async () => (await Go.PickProcessFiles()) ?? [],
     pickProcessFolder: () => Go.PickProcessFolder(),
     setProcessRules: async (names: string[], folders: string[]) => {

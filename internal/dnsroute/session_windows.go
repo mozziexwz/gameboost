@@ -282,10 +282,11 @@ func (s *Session) relayEncrypted(client *net.TCPConn, port uint16) {
 }
 
 // FlushCache discards answers from the resolver path that just changed.
-func (s *Session) FlushCache() {
+func (s *Session) FlushCache() error {
 	if ok, _, _ := dnsFlush.Call(); ok == 0 {
-		s.log("Windows DNS 缓存清理失败")
+		return errors.New("Windows DNS 缓存清理失败")
 	}
+	return nil
 }
 
 func (s *Session) Close() error {
@@ -298,7 +299,11 @@ func (s *Session) Close() error {
 			ln.Close()
 		}
 		s.wg.Wait()
-		closeDNSHandles(func(h uintptr) { s.driver.close.Call(h) }, s.FlushCache, s.packet, s.tailDrop, s.portDrop)
+		closeDNSHandles(func(h uintptr) { s.driver.close.Call(h) }, func() {
+			if err := s.FlushCache(); err != nil {
+				s.log("%v", err)
+			}
+		}, s.packet, s.tailDrop, s.portDrop)
 		if s.closeDoH != nil {
 			s.closeDoH()
 		}

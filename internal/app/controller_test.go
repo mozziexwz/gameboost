@@ -44,16 +44,17 @@ func (e *fakeEngine) Close() error    { e.mu.Lock(); e.closed++; e.mu.Unlock(); 
 func (e *fakeEngine) closeCount() int { e.mu.Lock(); defer e.mu.Unlock(); return e.closed }
 
 type fakeRedirector struct {
-	mu           sync.Mutex
-	calls        []string
-	nextID       uint32
-	failSOCKS    bool
-	failRuleCall int // 1-based AddProxyRule call that fails; 0 = never
-	ruleCalls    int
-	startFails   bool
-	relayErr     error
-	rules        map[uint32]string
-	proxies      map[uint32]bool
+	mu                      sync.Mutex
+	calls                   []string
+	nextID                  uint32
+	failSOCKS, failTakeover bool
+	failRuleCall            int // 1-based rule insertion that fails; 0 = never
+	failDisable, failPorts  bool
+	ruleCalls               int
+	startFails              bool
+	relayErr                error
+	rules                   map[uint32]string
+	proxies                 map[uint32]bool
 
 	// TraceConnections is kept out of calls so the existing call sequences
 	// stay as they are; traceLog records where tracing began and ended.
@@ -73,7 +74,7 @@ func (r *fakeRedirector) AddSOCKS5(host string, port uint16, user, password stri
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.record(fmt.Sprintf("add-socks5 %s:%d %s domain=%v", host, port, user, sendDomain))
-	if r.failSOCKS {
+	if r.failSOCKS || (r.failTakeover && len(r.proxies) > 0) {
 		return 0, errors.New("socks5 rejected")
 	}
 	r.nextID++
@@ -90,15 +91,26 @@ func (r *fakeRedirector) DeleteProxy(id uint32) bool {
 	return ok
 }
 
+func (r *fakeRedirector) AddDirectRule(processes, hosts string) (uint32, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.record("direct " + processes + " -> " + hosts)
+	return r.insertRule(processes)
+}
+
 func (r *fakeRedirector) AddProxyRule(processes, hosts string, proxyID uint32) (uint32, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.ruleCalls++
 	if hosts == "*" {
 		r.record("add-rule " + processes)
 	} else {
 		r.record("add-rule " + processes + " -> " + hosts)
 	}
+	return r.insertRule(processes)
+}
+
+func (r *fakeRedirector) insertRule(processes string) (uint32, error) {
+	r.ruleCalls++
 	if r.ruleCalls == r.failRuleCall {
 		return 0, errors.New("rule rejected")
 	}
@@ -111,9 +123,7 @@ func (r *fakeRedirector) AddTCPRule(processes, hosts, ports string, proxyID uint
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.record(fmt.Sprintf("add-tcp-rule %s -> %s:%s via %d", processes, hosts, ports, proxyID))
-	r.nextID++
-	r.rules[r.nextID] = processes
-	return r.nextID, nil
+	return r.insertRule(processes)
 }
 
 func (r *fakeRedirector) EditTCPRule(id uint32, processes, hosts, ports string, proxyID uint32) error {
@@ -138,13 +148,16 @@ func (r *fakeRedirector) DisableRule(id uint32) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.record(fmt.Sprintf("disable-rule %d", id))
-	return true
+	return !r.failDisable
 }
 
 func (r *fakeRedirector) SetLocalhostProxyPorts(ports []uint16) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.record(fmt.Sprintf("localhost-ports %v", ports))
+	if r.failPorts && len(ports) > 0 {
+		return errors.New("port setup failed")
+	}
 	return nil
 }
 
@@ -210,14 +223,15 @@ func (r *fakeRedirector) snapshot() ([]string, int, int) {
 }
 
 type fakeSystem struct {
-	elevated    bool
-	conflicts   []Conflict
-	running     []string
-	ensureRule  func() error
-	driverStops int
-	cleanups    int
-	unloading   int // DriverUnloading answers true this many times; -1 forever
-	mu          sync.Mutex
+	elevated     bool
+	conflicts    []Conflict
+	running      []string
+	ensureRule   func() error
+	rollbackRule func() error
+	driverStops  int
+	cleanups     int
+	unloading    int // DriverUnloading answers true this many times; -1 forever
+	mu           sync.Mutex
 }
 
 func (s *fakeSystem) DriverUnloading() bool {
@@ -234,11 +248,11 @@ func (s *fakeSystem) DriverUnloading() bool {
 
 func (s *fakeSystem) Elevated() bool        { return s.elevated }
 func (s *fakeSystem) Conflicts() []Conflict { return s.conflicts }
-func (s *fakeSystem) EnsureRelayFirewallRule() error {
+func (s *fakeSystem) EnsureRelayFirewallRule(store.RouteMode) (func() error, error) {
 	if s.ensureRule != nil {
-		return s.ensureRule()
+		return s.rollbackRule, s.ensureRule()
 	}
-	return nil
+	return s.rollbackRule, nil
 }
 func (s *fakeSystem) RunningProcesses([]string) []string { return s.running }
 func (s *fakeSystem) StopDriver() (string, error)        { s.driverStops++; return "STOPPED", nil }
@@ -395,6 +409,7 @@ func newHarness(t *testing.T, mutate func(*harness)) *harness {
 				h.mu.Unlock()
 			}, nil
 		},
+		StartDNS:      fakeDNS,
 		SystemProxies: h.proxies,
 		Environment:   h.environment,
 		System:        h.sys,
@@ -479,14 +494,19 @@ func TestStartReportsWarnings(t *testing.T) {
 
 type closeFunc func() error
 
-func (f closeFunc) Close() error { return f() }
+func (f closeFunc) Close() error      { return f() }
+func (f closeFunc) FlushCache() error { return nil }
 
 type testDNSProtection struct {
 	closeFunc
 	flush func()
 }
 
-func (s testDNSProtection) FlushCache() { s.flush() }
+func (s testDNSProtection) FlushCache() error { s.flush(); return nil }
+
+func fakeDNS(probe.Proxy, []doh.Flow) (io.Closer, error) {
+	return testDNSProtection{closeFunc: func() error { return nil }, flush: func() {}}, nil
+}
 
 func TestIPModeUsesOnlyDestinationsAndKeepsDNSProtection(t *testing.T) {
 	h := newHarness(t, func(h *harness) {
@@ -1398,7 +1418,7 @@ func TestRelayFailureRollsBackProtectedSession(t *testing.T) {
 	h.allEnginesClosed(t)
 	h.red.startFails = false
 	h.red.relayErr = nil
-	h.c.deps.StartDNS = nil
+	h.c.deps.StartDNS = fakeDNS
 	if _, err := h.c.Start(); err != nil {
 		t.Fatalf("retry: %v", err)
 	}

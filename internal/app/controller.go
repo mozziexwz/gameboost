@@ -44,6 +44,7 @@ type Redirector interface {
 	Prepare()
 	AddSOCKS5(host string, port uint16, user, password string, sendDomain bool) (uint32, error)
 	DeleteProxy(id uint32) bool
+	AddDirectRule(processes, hosts string) (uint32, error)
 	// AddProxyRule proxies TCP and UDP matching the process and host lists.
 	AddProxyRule(processes, hosts string, proxyID uint32) (uint32, error)
 	// AddTCPRule proxies the processes' TCP connections to the listed hosts
@@ -78,7 +79,7 @@ type Conflict struct {
 type System interface {
 	Elevated() bool
 	Conflicts() []Conflict
-	EnsureRelayFirewallRule() error
+	EnsureRelayFirewallRule(mode store.RouteMode) (rollback func() error, err error)
 	RunningProcesses(names []string) []string
 	// StopDriver stops the packet driver service and reports its state.
 	StopDriver() (string, error)
@@ -189,11 +190,12 @@ var (
 )
 
 type connection struct {
-	proxy       probe.Proxy
-	entrance    probe.RelayTarget
-	entranceIPs []net.IP
-	transport   string
-	eng         CoreEngine
+	proxy         probe.Proxy
+	entrance      probe.RelayTarget
+	entranceIPs   []net.IP
+	entrancePorts []uint16 // actual single-port bindings, independent of the TCP latency probe
+	transport     string
+	eng           CoreEngine
 }
 
 type session struct {
@@ -397,15 +399,45 @@ func (c *Controller) DeleteConfig(name string) error {
 	return nil
 }
 
-// SetMode selects which list is active, keeping both lists for the next start.
+// SetMode selects the active rules without changing any list.
 func (c *Controller) SetMode(mode store.RouteMode) error {
+	c.mu.Lock()
+	if err := c.ruleEditErrorLocked(); err != nil {
+		c.mu.Unlock()
+		return err
+	}
+	next := copySettings(c.settings)
+	next.Mode = mode
+	err := c.deps.Layout.SaveSettings(next)
+	if err == nil {
+		c.settings = next
+	}
+	c.mu.Unlock()
+	if err == nil {
+		c.emit()
+	}
+	return err
+}
+
+// SetGlobalRules persists all three lists together, including empty exclusions.
+func (c *Controller) SetGlobalRules(names, paths, cidrs []string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := c.ruleEditErrorLocked(); err != nil {
 		return err
 	}
+	folders, err := store.NormalizeProcessFolders(paths)
+	if err != nil {
+		return err
+	}
+	targets, err := store.NormalizeTargets(cidrs)
+	if err != nil {
+		return err
+	}
 	next := copySettings(c.settings)
-	next.Mode = mode
+	next.ExcludedProcesses = store.NormalizeProcesses(names)
+	next.ExcludedFolders = folders
+	next.GlobalDirectCIDRs = targets
 	if err := c.deps.Layout.SaveSettings(next); err != nil {
 		return err
 	}
@@ -435,7 +467,7 @@ func (c *Controller) SetTargets(values []string) error {
 
 // SetProcesses replaces the list that will be used at the next start.
 func (c *Controller) SetProcesses(names []string) error {
-	processes := normalizeProcesses(names)
+	processes := store.NormalizeProcesses(names)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := c.ruleEditErrorLocked(); err != nil {
@@ -448,20 +480,6 @@ func (c *Controller) SetProcesses(names []string) error {
 	}
 	c.settings = next
 	return nil
-}
-
-func normalizeProcesses(names []string) []string {
-	processes := make([]string, 0, len(names))
-	seen := make(map[string]bool)
-	for _, name := range names {
-		name = strings.ReplaceAll(strings.TrimSpace(name), "/", "\\")
-		key := strings.ToLower(name)
-		if name != "" && !seen[key] {
-			processes = append(processes, name)
-			seen[key] = true
-		}
-	}
-	return processes
 }
 
 // SetProcessFolders saves the directories whose executables will be accelerated.
@@ -490,7 +508,7 @@ func (c *Controller) SetProcessRules(names, paths []string) error {
 	if err != nil {
 		return err
 	}
-	processes := normalizeProcesses(names)
+	processes := store.NormalizeProcesses(names)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := c.ruleEditErrorLocked(); err != nil {
@@ -561,6 +579,12 @@ func (c *Controller) startConnection(cfg *engine.Config, transport string) (conn
 	link := connection{proxy: proxy, entrance: probe.RelayTargetFromProfile(cfg.Profile), transport: transport, eng: eng}
 	if node, ok := eng.(interface{ EntranceIPs(string) []net.IP }); ok && link.entrance.Err == "" {
 		link.entranceIPs = node.EntranceIPs(link.entrance.Address)
+		// A unique TCP probe implies one server. A UDP node can use different ports.
+		for _, binding := range run.Profile.GetServers()[0].GetPortBindings() {
+			if port := binding.GetPort(); port > 0 {
+				link.entrancePorts = append(link.entrancePorts, uint16(port))
+			}
+		}
 	}
 	return link, nil
 }
@@ -661,14 +685,20 @@ func (c *Controller) Start() (warnings []string, err error) {
 }
 
 func (c *Controller) startSession(s store.Settings) (sess *session, warnings []string, err error) {
-	var undo []func()
+	var undo []func() error
+	var releaseRuntime func()
 	var secrets []string
 	defer func() {
+		if releaseRuntime != nil {
+			defer releaseRuntime()
+		}
 		if err == nil {
 			return
 		}
 		for i := len(undo) - 1; i >= 0; i-- {
-			undo[i]()
+			if failure := undo[i](); failure != nil {
+				err = errors.Join(err, fmt.Errorf("启动回滚失败：%w", failure))
+			}
 		}
 		for _, s := range secrets {
 			c.log.RemoveSecret(s)
@@ -709,7 +739,7 @@ func (c *Controller) startSession(s store.Settings) (sess *session, warnings []s
 				return nil, nil, fmt.Errorf("分流组件检查失败：%w", err)
 			}
 			// Held until the DLL is loaded and the driver has started.
-			defer release()
+			releaseRuntime = release
 		}
 	}
 	cfg, err := c.deps.Layout.LoadConfig(s.CurrentConfig)
@@ -733,7 +763,7 @@ func (c *Controller) startSession(s store.Settings) (sess *session, warnings []s
 	if warning != "" {
 		warnings = append(warnings, warning)
 	}
-	undo = append(undo, func() { link.eng.Close() })
+	undo = append(undo, link.eng.Close)
 	port := uint16(link.eng.Addr().Port)
 	c.log.Printf(logx.App, "mieru 客户端已启动（%s），本地端口 %d", strings.ToUpper(link.transport), port)
 	user, password := link.proxy.User, link.proxy.Password
@@ -746,12 +776,12 @@ func (c *Controller) startSession(s store.Settings) (sess *session, warnings []s
 	}
 
 	var local *sysproxy.Server
-	if s.SystemProxy {
+	if s.SystemProxy && s.Mode != store.ModeGlobal {
 		local, err = c.listenProxy(link)
 		if err != nil {
 			return nil, nil, err
 		}
-		undo = append(undo, func() { local.Close() })
+		undo = append(undo, local.Close)
 	}
 	if pure {
 		if err = c.applyProxy(local); err != nil {
@@ -762,7 +792,7 @@ func (c *Controller) startSession(s store.Settings) (sess *session, warnings []s
 	}
 	diag := newConnDiag(c.log)
 	diag.setPrograms(programs)
-	diag.ipMode = s.Mode == store.ModeIP
+	diag.mode = s.Mode
 	diag.setProxy(int(port), "加速")
 	observed := false
 	if o, ok := link.eng.(observer); ok {
@@ -775,48 +805,78 @@ func (c *Controller) startSession(s store.Settings) (sess *session, warnings []s
 		return nil, nil, err
 	}
 	red.Prepare()
-	proxyID, err := red.AddSOCKS5("127.0.0.1", port, user, password, s.Mode == store.ModeProcess)
+	proxyID, err := red.AddSOCKS5("127.0.0.1", port, user, password, s.Mode != store.ModeIP)
 	if err != nil {
 		return nil, nil, err
 	}
-	undo = append(undo, func() { red.DeleteProxy(proxyID) })
+	undo = append(undo, func() error { return undoResult(red.DeleteProxy(proxyID), "删除代理配置") })
 
 	var rules []uint32
-	// The system-proxy rule must come first: rules match in order.
+	addDirect := func(names, targets string) error {
+		id, err := red.AddDirectRule(names, targets)
+		if err != nil {
+			return err
+		}
+		rules = append(rules, id)
+		undo = append(undo, func() error { return undoResult(red.DeleteRule(id), "删除直连规则") })
+		return nil
+	}
+	// First match wins. Exclusions precede takeover, even for loopback proxies.
+	if s.Mode == store.ModeGlobal {
+		if excluded := strings.Join(s.ExcludedRules(), ";"); excluded != "" {
+			if err := addDirect(excluded, "*"); err != nil {
+				return nil, nil, fmt.Errorf("设置排除程序失败：%w", err)
+			}
+		}
+	}
 	var takeover *proxyTakeover
-	if s.Mode == store.ModeProcess && c.deps.SystemProxies != nil {
+	if s.Mode != store.ModeIP && c.deps.SystemProxies != nil {
 		if takeover, err = c.startTakeover(red, link.proxy, local, programs, &undo, &secrets); err != nil {
 			return nil, nil, err
 		}
+		if s.Mode == store.ModeGlobal && len(takeover.endpoints) > 0 {
+			warnings = append(warnings, "检测到第三方系统代理，未排除软件的代理请求由 GAMEBOOST 接管。若排除程序仍需使用第三方代理，请将其代理内核也加入排除清单，避免二次代理。")
+		}
 		rules = append(rules, takeover.ruleID)
 		diag.setProxy(takeover.server.Addr().Port, "改由 GAMEBOOST 接管（系统代理）")
+	}
+	if s.Mode == store.ModeGlobal {
+		direct, err := s.GlobalDirectHosts()
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := addDirect("*", direct); err != nil {
+			return nil, nil, fmt.Errorf("设置全局直连网段失败：%w", err)
+		}
 	}
 	ruleID, err := red.AddProxyRule(programs, hosts, proxyID)
 	if err != nil {
 		return nil, nil, err
 	}
 	rules = append(rules, ruleID)
-	undo = append(undo, func() { red.DeleteRule(ruleID) })
+	undo = append(undo, func() error { return undoResult(red.DeleteRule(ruleID), "删除代理规则") })
 	// The DNS relay also binds to the local interfaces, so the allow rule
 	// must be ready before StartDNS, as well as before the redirector starts.
-	if err := sys.EnsureRelayFirewallRule(); err != nil {
+	rollbackFirewall, err := sys.EnsureRelayFirewallRule(s.Mode)
+	if rollbackFirewall != nil {
+		undo = append(undo, rollbackFirewall)
+	}
+	if err != nil {
 		return nil, nil, err
 	}
-	var dns io.Closer
-	if c.deps.StartDNS != nil {
-		bypass := link.eng.DNSFlows()
-		if len(link.entranceIPs) > 0 {
-			ip, _ := netip.AddrFromSlice(link.entranceIPs[0])
-			bypass = append(bypass, doh.Flow{Endpoint: netip.AddrPortFrom(ip.Unmap(), uint16(link.entrance.Port))})
-		}
-		dns, err = c.deps.StartDNS(link.proxy, bypass)
-		if err != nil {
-			return nil, nil, fmt.Errorf("无法启用 DNS 防泄露：%w", err)
-		}
-		undo = append(undo, func() { c.closeDNSAndDriver(dns) })
+	if c.deps.StartDNS == nil {
+		return nil, nil, errors.New("无法启用 DNS 防泄露，缺少 DNS 服务")
+	}
+	dns, err := c.deps.StartDNS(link.proxy, link.dnsBypass())
+	undo = append(undo, func() error { return c.closeDNSAndDriver(dns) })
+	if err != nil {
+		return nil, nil, fmt.Errorf("无法启用 DNS 防泄露：%w", err)
+	}
+	if dns == nil {
+		return nil, nil, errors.New("无法启用 DNS 防泄露，DNS 服务未启动")
 	}
 	stopTrace := red.TraceConnections(diag.decision)
-	undo = append(undo, stopTrace)
+	undo = append(undo, func() error { stopTrace(); return nil })
 	if !red.Start() {
 		if err := red.RelayStartError(); err != nil {
 			return nil, nil, err
@@ -826,9 +886,18 @@ func (c *Controller) startSession(s store.Settings) (sess *session, warnings []s
 		}
 		return nil, nil, errors.New("分流启动失败，详细原因见日志")
 	}
-	undo = append(undo, func() { red.Stop() })
-	if cache, ok := dns.(interface{ FlushCache() }); ok {
-		cache.FlushCache()
+	undo = append(undo, func() error { return undoResult(red.Stop(), "停止分流中继") })
+	cache, ok := dns.(interface{ FlushCache() error })
+	if !ok {
+		return nil, nil, errors.New("DNS 服务不支持清理缓存")
+	}
+	if err := cache.FlushCache(); err != nil {
+		return nil, nil, err
+	}
+	if relay, ok := red.(interface{ IPv6RelayWarning() string }); ok {
+		if warning := relay.IPv6RelayWarning(); warning != "" {
+			warnings = append(warnings, warning)
+		}
 	}
 
 	if s.Mode == store.ModeProcess {
@@ -840,11 +909,14 @@ func (c *Controller) startSession(s store.Settings) (sess *session, warnings []s
 		if err = c.applyProxy(local); err != nil {
 			return nil, nil, err
 		}
-		undo = append(undo, func() { c.restoreProxy() })
+		undo = append(undo, func() error { _, err := c.restoreProxy(); return err })
 		if takeover != nil && len(takeover.endpoints) > 0 {
 			c.mu.Lock()
-			c.updateTakeoverLocked(takeover, programs, nil)
+			updated := c.updateTakeoverLocked(takeover, programs, nil)
 			c.mu.Unlock()
+			if !updated {
+				return nil, nil, errors.New("启动时切换系统代理接管规则失败")
+			}
 		}
 	}
 	c.log.Printf(logx.App, "加速已开始（配置 %s）", s.CurrentConfig)
@@ -856,6 +928,32 @@ func (c *Controller) startSession(s store.Settings) (sess *session, warnings []s
 		rules: rules, since: time.Now(), secrets: secrets, takeover: takeover, dns: dns,
 		diag: diag, stopTrace: stopTrace, observed: observed, local: local,
 	}, warnings, nil
+}
+
+func undoResult(ok bool, action string) error {
+	if !ok {
+		return errors.New(action + "失败")
+	}
+	return nil
+}
+
+func (link connection) dnsBypass() []doh.Flow {
+	bypass := link.eng.DNSFlows()
+	// The engine also supplies DNS-relevant ranges and UDP-only nodes.
+	for _, candidate := range link.entranceIPs {
+		ip, ok := netip.AddrFromSlice(candidate)
+		if !ok {
+			continue
+		}
+		for _, port := range link.entrancePorts {
+			bypass = append(bypass, doh.Flow{Endpoint: netip.AddrPortFrom(ip.Unmap(), port), UDP: link.transport == engine.TransportUDP})
+		}
+		// An entrance check always uses TCP, even on an active UDP tunnel.
+		if link.transport == engine.TransportUDP {
+			bypass = append(bypass, doh.Flow{Endpoint: netip.AddrPortFrom(ip.Unmap(), uint16(link.entrance.Port))})
+		}
+	}
+	return bypass
 }
 
 // observer is implemented by engines that report the connections they serve
@@ -941,7 +1039,7 @@ func (c *Controller) stop() error {
 	}
 	c.state = StateStopping
 	sess, red := c.session, c.red
-	restoreProxy := c.settings.SystemProxy || sess.local != nil
+	restoreProxy := c.settings.Mode != store.ModeGlobal && (c.settings.SystemProxy || sess.local != nil)
 	c.mu.Unlock()
 	c.emit()
 	var restoreErr error
@@ -996,17 +1094,21 @@ func (c *Controller) stop() error {
 
 // The DNS session already holds WinDivert handles when the relay starts.
 // Release them on rollback before asking the driver to unload, as on Stop.
-func (c *Controller) closeDNSAndDriver(dns io.Closer) {
+func (c *Controller) closeDNSAndDriver(dns io.Closer) error {
+	var closeErr error
 	if dns != nil {
 		if err := dns.Close(); err != nil {
-			c.log.Printf(logx.App, "关闭 DNS 防泄露：%v", err)
+			closeErr = fmt.Errorf("关闭 DNS 防泄露：%w", err)
+			c.log.Printf(logx.App, "%v", closeErr)
 		}
 	}
-	if state, err := c.deps.System.StopDriver(); err != nil {
+	state, err := c.deps.System.StopDriver()
+	if err != nil {
 		c.log.Printf(logx.App, "驱动未能卸载（%s）：%v。如果其他软件正在使用它，这是正常的", state, err)
-	} else {
-		c.log.Printf(logx.App, "驱动状态：%s", state)
+		return errors.Join(closeErr, fmt.Errorf("卸载驱动：%w", err))
 	}
+	c.log.Printf(logx.App, "驱动状态：%s", state)
+	return closeErr
 }
 
 // Shutdown rejects new work, waits for transitions and maintenance, and
@@ -1035,7 +1137,7 @@ func (c *Controller) Preflight() (elevated bool, conflicts []Conflict) {
 // can warn before stopping or starting acceleration.
 func (c *Controller) RunningProcesses() []string {
 	s := c.Settings()
-	if s.Mode == store.ModeIP {
+	if s.Mode != store.ModeProcess {
 		return nil
 	}
 	return c.deps.System.RunningProcesses(s.ProcessRules())
@@ -1219,5 +1321,8 @@ func copySettings(s store.Settings) store.Settings {
 	s.Processes = append([]string{}, s.Processes...)
 	s.ProcessFolders = append([]string{}, s.ProcessFolders...)
 	s.Targets = append([]string{}, s.Targets...)
+	s.ExcludedProcesses = append([]string{}, s.ExcludedProcesses...)
+	s.ExcludedFolders = append([]string{}, s.ExcludedFolders...)
+	s.GlobalDirectCIDRs = append([]string{}, s.GlobalDirectCIDRs...)
 	return s
 }

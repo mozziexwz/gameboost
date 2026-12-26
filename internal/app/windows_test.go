@@ -7,6 +7,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/mozziexwz/gameboost/internal/redirector"
+	"github.com/mozziexwz/gameboost/internal/store"
 )
 
 // The bridge's notices are matched by their exact text, so they must stay in
@@ -43,4 +46,47 @@ func TestBrandRedirectorLine(t *testing.T) {
 			t.Errorf("brandRedirectorLine(%q) = %q, want %q", in, got, want)
 		}
 	}
+}
+
+// Exercise the shipped ABI without opening WinDivert or altering networking.
+func TestGlobalRulesWithDLL(t *testing.T) {
+	path := os.Getenv("MSBOOST_CORE_DLL")
+	if path == "" {
+		t.Skip("set MSBOOST_CORE_DLL for the patched runtime")
+	}
+	core, err := redirector.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	red := coreAdapter{core}
+	proxy, err := red.AddSOCKS5("127.0.0.1", 45678, "test", "test", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if !red.DeleteProxy(proxy) {
+			t.Error("failed to delete proxy")
+		}
+	})
+	hosts, err := (store.Settings{GlobalDirectCIDRs: []string{"203.0.113.0/24"}}).GlobalDirectHosts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var previous uint32
+	add := func(id uint32, err error) {
+		t.Helper()
+		if err != nil || id <= previous {
+			t.Fatal(id, err)
+		}
+		previous = id
+		t.Cleanup(func() {
+			if !red.DeleteRule(id) {
+				t.Errorf("failed to delete rule %d", id)
+			}
+		})
+	}
+	add(red.AddDirectRule(`tool.exe;C:\Apps\*`, "*"))
+	add(red.AddTCPRule("*", "127.0.0.1", "7890", proxy))
+	add(red.AddDirectRule("*", hosts))
+	add(red.AddProxyRule("*", "*", proxy))
 }

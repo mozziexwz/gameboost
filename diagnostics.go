@@ -17,6 +17,15 @@ func diagnosticProxyLine(enabled bool, local string) string {
 }
 
 func diagnosticRuleLines(settings store.Settings, running []string) []string {
+	if settings.Mode == store.ModeGlobal {
+		return []string{
+			"代理模式：全局模式",
+			"排除程序：" + strings.Join(settings.ExcludedProcesses, "、"),
+			"排除文件夹：" + strings.Join(settings.ExcludedFolders, "、"),
+			"自定义直连网段：" + strings.Join(settings.GlobalDirectCIDRs, "、"),
+			"内置直连网段：" + strings.Join(store.BuiltinDirectCIDRs(), "、"),
+		}
+	}
 	if settings.Mode == store.ModeIP {
 		return []string{"代理模式：IP 模式", "目标 IP：" + strings.Join(settings.Targets, "、")}
 	}

@@ -175,6 +175,59 @@ func processImagePath(pid uint32) string {
 	return windows.UTF16ToString(path[:size])
 }
 
+type RunningApp struct {
+	Name         string `json:"name"`
+	Path         string `json:"path"`
+	Self         bool   `json:"self"`
+	ReadablePath bool   `json:"readablePath"`
+}
+
+func RunningApps() ([]RunningApp, error) {
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer windows.CloseHandle(snap)
+	var entry windows.ProcessEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	var apps []RunningApp
+	for err = windows.Process32First(snap, &entry); err == nil; err = windows.Process32Next(snap, &entry) {
+		if entry.ProcessID == 0 {
+			continue
+		}
+		apps = append(apps, RunningApp{Name: windows.UTF16ToString(entry.ExeFile[:]), Path: processImagePath(entry.ProcessID), Self: entry.ProcessID == windows.GetCurrentProcessId()})
+	}
+	if err != windows.ERROR_NO_MORE_FILES {
+		return nil, err
+	}
+	return uniqueApps(apps), nil
+}
+
+func uniqueApps(apps []RunningApp) []RunningApp {
+	seen := make(map[string]int)
+	out := make([]RunningApp, 0, len(apps))
+	for _, a := range apps {
+		a.ReadablePath = a.Path != ""
+		key := strings.ToLower(a.Path)
+		if !a.ReadablePath {
+			key = strings.ToLower(a.Name)
+		}
+		if i, ok := seen[key]; ok {
+			out[i].Self = out[i].Self || a.Self
+			continue
+		}
+		seen[key] = len(out)
+		out = append(out, a)
+	}
+	slices.SortFunc(out, func(a, b RunningApp) int {
+		if cmp := strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)); cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(strings.ToLower(a.Path), strings.ToLower(b.Path))
+	})
+	return out
+}
+
 // ProcessNames returns the image names of the running processes, each once.
 func ProcessNames() ([]string, error) {
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
