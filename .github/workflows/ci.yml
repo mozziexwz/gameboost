@@ -78,6 +78,13 @@ jobs:
         shell: pwsh
         run: ./scripts/verify-window-icon.ps1
 
+      - name: Audit the bundled executable and frontend dependencies
+        shell: pwsh
+        run: |
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -mode binary build/bin/GAMEBOOST.exe
+          if ($LASTEXITCODE -ne 0) { throw 'govulncheck failed' }
+          npm audit --prefix frontend
+
       # The portable release: one exe plus the license files.
       - name: Assemble release folder
         shell: pwsh
