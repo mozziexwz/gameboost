@@ -77,7 +77,7 @@ go test ./...
 wails build -clean -m -platform windows/amd64 -tags bundle
 ```
 
-便携版输出到 `build/bin/GAMEBOOST.exe`，内置 ProxyBridge 4.4.0 和 WinDivert 2.2.2-A。仓库包含上游的开发记录和用于测试的 `cmd/msboostctl`。
+便携版输出到 `build/bin/GAMEBOOST.exe`，内置 ProxyBridge 4.4.0 和 WinDivert 2.2.2-A。仓库包含用于测试的 `cmd/msboostctl`。
 
 在管理员 PowerShell 中运行 `./scripts/e2e-windows.ps1 -Outbound`，使用本机测试节点验证 WinDivert 分流和 DNS。验收日志写入 `.cache/e2e/windows-e2e-outbound.log`。
 
