@@ -67,6 +67,12 @@ type Redirector interface {
 	Stop() bool
 }
 
+// Strict routing requires both policy selection and listener verification.
+type strictRedirector interface {
+	ConfigureStrictGlobal(proxyID uint32, exclusions bool) (reset func() error, err error)
+	IPv6RelayWarning() string
+}
+
 // Conflict is something that would interfere with acceleration. Fix, when
 // set, names a fix FixConflict can apply.
 type Conflict struct {
@@ -423,6 +429,22 @@ func (c *Controller) SetMode(mode store.RouteMode) error {
 		c.emit()
 	}
 	return err
+}
+
+// SetStrictGlobal stores an independent preference used only in global mode.
+func (c *Controller) SetStrictGlobal(enabled bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.ruleEditErrorLocked(); err != nil {
+		return err
+	}
+	next := copySettings(c.settings)
+	next.StrictGlobal = enabled
+	if err := c.deps.Layout.SaveSettings(next); err != nil {
+		return err
+	}
+	c.settings = next
+	return nil
 }
 
 // SetGlobalRules persists all three lists together, including empty exclusions.
@@ -824,6 +846,20 @@ func (c *Controller) startSession(s store.Settings) (sess *session, warnings []s
 	}
 	undo = append(undo, func() error { return undoResult(red.DeleteProxy(proxyID), "删除代理配置") })
 
+	strict := s.Mode == store.ModeGlobal && s.StrictGlobal
+	if strict {
+		core, ok := red.(strictRedirector)
+		if !ok {
+			return nil, nil, errors.New("分流核心不支持严格防泄露，请更新核心")
+		}
+		reset, err := core.ConfigureStrictGlobal(proxyID, len(s.ExcludedRules()) != 0)
+		if err != nil {
+			return nil, nil, err
+		}
+		// Even failures before Start must undo the DLL's process-wide policy.
+		undo = append(undo, reset)
+	}
+
 	var rules []uint32
 	addDirect := func(names, targets string) error {
 		id, err := red.AddDirectRule(names, targets)
@@ -900,13 +936,16 @@ func (c *Controller) startSession(s store.Settings) (sess *session, warnings []s
 		return nil, nil, errors.New("分流启动失败，详细原因见日志")
 	}
 	undo = append(undo, func() error { return undoResult(red.Stop(), "停止分流中继") })
-	if err := flushDNS(dns); err != nil {
-		return nil, nil, err
-	}
 	if relay, ok := red.(interface{ IPv6RelayWarning() string }); ok {
 		if warning := relay.IPv6RelayWarning(); warning != "" {
+			if strict {
+				return nil, nil, errors.New("严格防泄露启动失败：" + warning)
+			}
 			warnings = append(warnings, warning)
 		}
+	}
+	if err := flushDNS(dns); err != nil {
+		return nil, nil, err
 	}
 
 	if s.Mode == store.ModeProcess {

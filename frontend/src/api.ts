@@ -53,6 +53,7 @@ export interface Overview {
     excludedProcesses: string[]
     excludedFolders: string[]
     globalDirectCidrs: string[]
+    strictGlobal: boolean
     builtinDirectCidrs: string[]
     exitTarget: string
     transport: Transport // the user's choice
@@ -131,6 +132,7 @@ export const api = {
     pickExcludeFiles: async () => (await Go.PickExcludeFiles()) ?? [],
     pickExcludeFolder: () => Go.PickExcludeFolder(),
     setGlobalRules: Go.SetGlobalRules,
+    setStrictGlobal: Go.SetStrictGlobal,
     pickProcessFiles: async () => (await Go.PickProcessFiles()) ?? [],
     pickProcessFolder: () => Go.PickProcessFolder(),
     setProcessRules: async (names: string[], folders: string[]) => {

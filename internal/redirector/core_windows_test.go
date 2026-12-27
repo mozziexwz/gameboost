@@ -100,13 +100,17 @@ func TestRelayStatusABI(t *testing.T) {
 	if err := windows.GetModuleHandleEx(windows.GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, path, &module); err != nil {
 		t.Fatal(err)
 	}
-	for i, name := range []string{
+	exports := []string{
 		"AddProxyConfig", "AddRule", "ClearConnectionLogs", "DeleteProxyConfig", "DeleteRule",
 		"DisableRule", "EditProxyConfig", "EditRule", "EnableRule", "GetFlows", "GetRelayStartError",
 		"GetRulePosition", "MoveRuleToPosition", "SetConnectionCallback", "SetEnabled",
 		"SetLocalhostProxyPorts", "SetLogCallback", "SetLogEveryConnection", "SetTrafficLoggingEnabled",
 		"Start", "Stop", "TestProxyConfig", "TestProxyConfigEx", "GetRelayStatus",
-	} {
+	}
+	if core.procs["SetUnknownProcessPolicy"] != 0 {
+		exports = append(exports, "SetUnknownProcessPolicy")
+	}
+	for i, name := range exports {
 		want, err := windows.GetProcAddress(module, "ProxyBridge_"+name)
 		if err != nil {
 			t.Fatal(name, err)
@@ -252,6 +256,32 @@ func TestIPv6StartupLog(t *testing.T) {
 		}
 	}
 	core.Start()
+}
+
+func TestUnknownPolicyRequiresBothExports(t *testing.T) {
+	var calls [][2]uintptr
+	set := syscall.NewCallback(func(action, id uintptr) uintptr {
+		calls = append(calls, [2]uintptr{action, id})
+		return 0
+	})
+	core := &Core{procs: map[string]uintptr{"GetRelayStatus": 1}}
+	if err := core.SetUnknownProcessPolicy(ActionDirect, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := core.SetUnknownProcessPolicy(ActionBlock, 0); err == nil || !strings.Contains(err.Error(), "SetUnknownProcessPolicy") {
+		t.Fatal(err)
+	}
+	core.procs = map[string]uintptr{"SetUnknownProcessPolicy": set}
+	if err := core.SetUnknownProcessPolicy(ActionProxy, 42); err == nil || !strings.Contains(err.Error(), "GetRelayStatus") {
+		t.Fatal(err)
+	}
+	core.procs["GetRelayStatus"] = 1
+	for _, pair := range [][2]uintptr{{0, 42}, {2, 0}, {1, 0}} {
+		if err := core.SetUnknownProcessPolicy(Action(pair[0]), uint32(pair[1])); err != nil || len(calls) != 1 || calls[0] != pair {
+			t.Fatal(pair, calls, err)
+		}
+		calls = calls[:0]
+	}
 }
 
 func TestRelayStatusOverridesLog(t *testing.T) {

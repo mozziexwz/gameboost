@@ -57,6 +57,8 @@ export function SetProcessRules(arg1:Array<string>,arg2:Array<string>):Promise<m
 
 export function SetProcesses(arg1:Array<string>):Promise<Array<string>>;
 
+export function SetStrictGlobal(arg1:boolean):Promise<void>;
+
 export function SetSystemProxy(arg1:boolean):Promise<void>;
 
 export function SetTargets(arg1:Array<string>):Promise<Array<string>>;

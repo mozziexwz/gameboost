@@ -9,6 +9,7 @@ const lists = {
     ip: ['targets'],
 } as const
 type List = typeof lists[RouteMode][number]
+const strictHint = '未知来源的公网连接将按规则代理或阻断，可能影响 WSL2、Hyper-V 等内核转发。双栈环境要求 IPv6 中继可用。'
 const labels: Record<List, string> = {
     processes: '程序', processFolders: '文件夹', targets: '目标 IP',
     excludedProcesses: '排除程序', excludedFolders: '排除文件夹', globalDirectCidrs: '直连网段',
@@ -26,7 +27,7 @@ export function Rules(props: {overview: Overview, refresh: () => Promise<void>, 
     const [drafts, setDrafts] = useState<Partial<Record<List, string>>>({})
     const [working, setWorking] = useState(false)
     const [message, setMessage] = useState<{kind: 'error' | 'info', text: string} | null>(null)
-    const [dialog, setDialog] = useState<'apps' | 'builtin' | null>(null)
+    const [dialog, setDialog] = useState<'apps' | 'builtin' | 'strict' | null>(null)
     const locked = !idle || working || !!o.lockError
     const saved = (key: List) => o[key].join('\n')
     const value = (key: List) => drafts[key] ?? saved(key)
@@ -93,7 +94,13 @@ export function Rules(props: {overview: Overview, refresh: () => Promise<void>, 
 
     return (
         <div className="page fill">
-            <Card className="fill rules-card" title={global ? '全局规则' : ip ? '目标 IP' : '进程规则'} actions={
+            <Card className="fill rules-card" title={global ? '全局规则' : ip ? '目标 IP' : '进程规则'} actions={<>
+                {global && <>
+                    <button className="proxy-switch" role="switch" aria-checked={o.strictGlobal}
+                            disabled={locked} title={idle ? strictHint : '停止加速后可切换严格防泄露'}
+                            onClick={() => run(() => api.setStrictGlobal(!o.strictGlobal))}>严格防泄露</button>
+                    <button className="link small" aria-label="严格防泄露说明" onClick={() => setDialog('strict')}>说明</button>
+                </>}
                 <div className="segmented compact" role="group" aria-label="代理模式">
                     {routeModes.map(mode => <button key={mode} className={mode === o.mode ? 'on' : ''}
                         aria-pressed={mode === o.mode} disabled={locked}
@@ -101,7 +108,7 @@ export function Rules(props: {overview: Overview, refresh: () => Promise<void>, 
                         {modes[mode]}{changed(mode) && ' *'}
                     </button>)}
                 </div>
-            }>
+            </>}>
                 <div className="route-choice">
                     {!ip && <div className="segmented compact" role="group" aria-label="规则类型">
                         {lists[o.mode].map((key, i) => <button key={key} className={active === key ? 'on' : ''}
@@ -128,6 +135,11 @@ export function Rules(props: {overview: Overview, refresh: () => Promise<void>, 
                     {global && <span className="muted small dns-hint">排除程序仍受整机 DNS 防泄露保护</span>}
                 </div>
             </Card>
+            {dialog === 'strict' && <Modal title="严格防泄露" onClose={() => setDialog(null)}>
+                <p>开关单独保存，仅在全局模式生效。局域网和自定义直连网段仍然直连。</p>
+                <p>无法识别来源的公网连接，默认经节点代理。只要已保存的排除清单中有程序或文件夹，这类连接就会被阻断。</p>
+                <p>可能影响 WSL2、Hyper-V 等内核转发。双栈环境要求 IPv6 中继可用。程序退出或崩溃后不提供断网保护。</p>
+            </Modal>}
             {dialog === 'apps' && idle && <RunningApps draft={text} onClose={() => setDialog(null)} onAdd={add}/>}
             {dialog === 'builtin' && <Modal title="内置局域网及保留网段（只读）" onClose={() => setDialog(null)}>
                 <div className="builtin-ranges">{o.builtinDirectCidrs.map(cidr => <code key={cidr}>{cidr}</code>)}</div>

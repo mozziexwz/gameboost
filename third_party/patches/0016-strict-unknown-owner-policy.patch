@@ -1,0 +1,257 @@
+diff --git a/pb_internal.h b/pb_internal.h
+--- a/pb_internal.h
++++ b/pb_internal.h
+@@ -207,8 +207,10 @@
+ enum { RELAY_TCP4 = 1, RELAY_TCP6 = 2, RELAY_UDP4 = 4, RELAY_UDP6 = 8 };
+ typedef struct {
+     volatile LONG64 unknown_pid, missing_path, ipv6_block, proxy_fallback;
++    volatile LONG64 strict_proxy, strict_block;
+ } SESSION_COUNTS;
+ extern SESSION_COUNTS g_session_counts;
++RuleAction guard_ipv6_relay(RuleAction action, LONG bit);
+ extern volatile LONG g_relay_status;
+ extern volatile BOOL running;
+ extern DWORD g_current_process_id;
+@@ -322,7 +324,7 @@
+ RuleAction match_rule(const char *process_name, UINT32 dest_ip, UINT16 dest_port, BOOL is_udp, UINT32 *out_proxy_config_id);
+ RuleAction match_rule_v6_inner(const char *process_name, const UINT8 dest_ip6[16], UINT16 dest_port, BOOL is_udp, UINT32 *out_proxy_config_id);
+ RuleAction match_rule_v6(const char *process_name, const UINT8 dest_ip6[16], UINT16 dest_port, BOOL is_udp, UINT32 *out_proxy_config_id);
+-RuleAction check_process_rule(UINT32 src_ip, UINT16 src_port, UINT32 dest_ip, UINT16 dest_port, BOOL is_udp, DWORD *out_pid, UINT32 *out_proxy_config_id);
++RuleAction check_process_rule(UINT32 src_ip, UINT16 src_port, UINT32 if_index, UINT32 dest_ip, UINT16 dest_port, BOOL is_udp, DWORD *out_pid, UINT32 *out_proxy_config_id);
+ void update_has_active_rules(void);
+
+ // ---- pb_proxy.c ----
+diff --git a/pb_rules.c b/pb_rules.c
+--- a/pb_rules.c
++++ b/pb_rules.c
+@@ -84,6 +84,68 @@
+     return TRUE;
+ }
+
++// Protected by the rules lock so the action and proxy id change together.
++static RuleAction unknown_policy = RULE_ACTION_DIRECT;
++static UINT32 unknown_proxy_id;
++
++PROXYBRIDGE_API void ProxyBridge_SetUnknownProcessPolicy(RuleAction action, UINT32 proxy_config_id)
++{
++    AcquireSRWLockExclusive(&g_rules_lock);
++    unknown_policy = action;
++    unknown_proxy_id = proxy_config_id;
++    ReleaseSRWLockExclusive(&g_rules_lock);
++}
++
++static BOOL local_control(UINT32 src, UINT32 dst, UINT32 if_index, const UINT8 *dst6,
++                          UINT16 port, BOOL udp)
++{
++    if (udp && (port == 67 || port == 68 || port == 546 || port == 547)) return TRUE;
++    if (!dst6)
++        return (dst & 255) == 127 || is_broadcast_or_multicast(dst, src, if_index);
++
++    static const UINT8 loopback[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
++    static const UINT8 mapped[12] = {0,0,0,0,0,0,0,0,0,0,0xff,0xff};
++    return is_ipv6_multicast_or_linklocal(dst6) || !memcmp(dst6, loopback, 16) ||
++           (!memcmp(dst6, mapped, 12) && dst6[12] == 127);
++}
++
++static RuleAction unknown_owner(UINT32 src, UINT32 dst, UINT32 if_index, const UINT8 *dst6,
++                                UINT16 port, BOOL udp, UINT32 *out_id)
++{
++    UINT32 id = 0;
++    AcquireSRWLockShared(&g_rules_lock);
++    if (unknown_policy == RULE_ACTION_DIRECT || !g_proxy_enabled ||
++        local_control(src, dst, if_index, dst6, port, udp))
++    {
++        ReleaseSRWLockShared(&g_rules_lock);
++        return RULE_ACTION_DIRECT;
++    }
++
++    // NULL image selects only filtered '*' rules. A matched DIRECT has
++    // a nonzero rule id, unlike the default DIRECT on a miss.
++    RuleAction action = dst6 ? match_rule_v6_inner(NULL, dst6, port, udp, &id)
++                             : match_rule_inner(NULL, dst, port, udp, &id);
++    if (!g_tl_rule_id)
++    {
++        action = unknown_policy;
++        id = unknown_proxy_id;
++    }
++    ReleaseSRWLockShared(&g_rules_lock);
++
++    // Never turn an unusable strict proxy into a public direct connection.
++    if (action == RULE_ACTION_PROXY && usable_action(action, id, udp) != RULE_ACTION_PROXY)
++        action = RULE_ACTION_BLOCK;
++    if (dst6) action = guard_ipv6_relay(action, udp ? RELAY_UDP6 : RELAY_TCP6);
++    if (action == RULE_ACTION_PROXY)
++    {
++        if (out_id) *out_id = id;
++        InterlockedIncrement64(&g_session_counts.strict_proxy);
++    }
++    else if (action == RULE_ACTION_BLOCK)
++        InterlockedIncrement64(&g_session_counts.strict_block);
++    return action;
++}
++
+ RuleAction check_process_rule_v6(const UINT8 src_ip6[16], UINT16 src_port, const UINT8 dest_ip6[16], UINT16 dest_port, BOOL is_udp, DWORD *out_pid, UINT32 *out_proxy_config_id)
+ {
+     g_tl_rule_localhost = FALSE; g_tl_rule_id = 0;
+@@ -98,12 +160,12 @@
+     if (pid == 0)
+     {
+         InterlockedIncrement64(&g_session_counts.unknown_pid);
+-        return RULE_ACTION_DIRECT;
++        return unknown_owner(0, 0, 0, dest_ip6, dest_port, is_udp, out_proxy_config_id);
+     }
+     if (pid == g_current_process_id) return RULE_ACTION_DIRECT;
+     if (is_udp ? !udp_process_name(pid, process_name)
+                : !get_process_name_from_pid(pid, process_name, sizeof(process_name)))
+-        return RULE_ACTION_DIRECT;
++        return unknown_owner(0, 0, 0, dest_ip6, dest_port, is_udp, out_proxy_config_id);
+
+     UINT32 proxy_config_id = 0;
+     RuleAction action = match_rule_v6(process_name, dest_ip6, dest_port, is_udp, &proxy_config_id);
+@@ -708,7 +770,7 @@
+
+     while (rule != NULL)
+     {
+-        if (!rule->enabled)
++        if (!rule->enabled || (!process_name && strcmp(rule->process_name, "*") != 0))
+         {
+             rule = rule->next;
+             continue;
+@@ -783,7 +845,7 @@
+     }
+
+     // No specific rule matched, use wildcard if available
+-    if (wildcard_rule != NULL)
++    if (process_name && wildcard_rule != NULL)
+     {
+         g_tl_rule_localhost = wildcard_rule->localhost_via_proxy; g_tl_rule_id = wildcard_rule->rule_id;
+         if (out_proxy_config_id != NULL) *out_proxy_config_id = wildcard_rule->proxy_config_id;
+@@ -830,7 +892,7 @@
+
+     while (rule != NULL)
+     {
+-        if (!rule->enabled)
++        if (!rule->enabled || (!process_name && strcmp(rule->process_name, "*") != 0))
+         {
+             rule = rule->next;
+             continue;
+@@ -883,7 +945,7 @@
+         rule = rule->next;
+     }
+
+-    if (wildcard_rule != NULL)
++    if (process_name && wildcard_rule != NULL)
+     {
+         g_tl_rule_localhost = wildcard_rule->localhost_via_proxy; g_tl_rule_id = wildcard_rule->rule_id;
+         if (out_proxy_config_id != NULL) *out_proxy_config_id = wildcard_rule->proxy_config_id;
+@@ -909,7 +971,7 @@
+     return action;
+ }
+
+-RuleAction check_process_rule(UINT32 src_ip, UINT16 src_port, UINT32 dest_ip, UINT16 dest_port, BOOL is_udp, DWORD *out_pid, UINT32 *out_proxy_config_id)
++RuleAction check_process_rule(UINT32 src_ip, UINT16 src_port, UINT32 if_index, UINT32 dest_ip, UINT16 dest_port, BOOL is_udp, DWORD *out_pid, UINT32 *out_proxy_config_id)
+ {
+     g_tl_rule_localhost = FALSE; g_tl_rule_id = 0;
+     DWORD pid;
+@@ -926,7 +988,7 @@
+     if (pid == 0)
+     {
+         InterlockedIncrement64(&g_session_counts.unknown_pid);
+-        return RULE_ACTION_DIRECT;
++        return unknown_owner(src_ip, dest_ip, if_index, NULL, dest_port, is_udp, out_proxy_config_id);
+     }
+
+     // Auto-exclude: Always bypass the process that loaded this DLL (prevents loops)
+@@ -935,7 +997,7 @@
+
+     if (is_udp ? !udp_process_name(pid, process_name)
+                : !get_process_name_from_pid(pid, process_name, sizeof(process_name)))
+-        return RULE_ACTION_DIRECT;
++        return unknown_owner(src_ip, dest_ip, if_index, NULL, dest_port, is_udp, out_proxy_config_id);
+
+     // Use unified rule matching function
+     UINT32 proxy_config_id = 0;
+diff --git a/ProxyBridge.c b/ProxyBridge.c
+--- a/ProxyBridge.c
++++ b/ProxyBridge.c
+@@ -161,8 +161,6 @@
+     return FALSE;
+ }
+ #define WinDivertSend(h, p, l, s, a) pb_divert_send((h), (p), (l), (a))
+-
+-static RuleAction guard_ipv6_relay(RuleAction action, LONG bit);
+
+ DWORD WINAPI packet_processor(LPVOID arg)
+ {
+@@ -649,7 +647,7 @@
+                     DWORD pid = 0;
+                     UINT32 proxy_config_id = 0;
+
+-                    action = check_process_rule(src_ip, src_port, dest_ip, dest_port, TRUE, &pid, &proxy_config_id);
++                    action = check_process_rule(src_ip, src_port, addr.Network.IfIdx, dest_ip, dest_port, TRUE, &pid, &proxy_config_id);
+                     if (action == RULE_ACTION_DIRECT && pid > 0)
+                         udp_direct_remember(FALSE, &dest_ip, src_port, dest_port);
+
+@@ -912,7 +910,7 @@
+                 DWORD pid = 0;
+                 UINT32 proxy_config_id = 0;
+
+-                action = check_process_rule(src_ip, src_port, orig_dest_ip, orig_dest_port, FALSE, &pid, &proxy_config_id);
++                action = check_process_rule(src_ip, src_port, addr.Network.IfIdx, orig_dest_ip, orig_dest_port, FALSE, &pid, &proxy_config_id);
+
+                 BYTE orig_dest_first_octet = (orig_dest_ip >> 0) & 0xFF;
+                 if (action == RULE_ACTION_PROXY && !g_tl_rule_localhost && orig_dest_first_octet == 127 &&
+@@ -1501,7 +1499,7 @@
+     return (DWORD)InterlockedCompareExchange(&g_relay_status, 0, 0);
+ }
+
+-static RuleAction guard_ipv6_relay(RuleAction action, LONG bit)
++RuleAction guard_ipv6_relay(RuleAction action, LONG bit)
+ {
+     if (action == RULE_ACTION_PROXY && !(g_relay_status & bit))
+     {
+@@ -1711,7 +1709,10 @@
+ PROXYBRIDGE_API BOOL ProxyBridge_Stop(void)
+ {
+     if (!running)
++    {
++        ProxyBridge_SetUnknownProcessPolicy(RULE_ACTION_DIRECT, 0);
+         return FALSE;
++    }
+
+     running = FALSE;
+
+@@ -1793,9 +1794,11 @@
+     memset((void*)port_direct_bitmap,  0, sizeof(port_direct_bitmap));
+
+     bridge_stop();  // MSBOOST patch P5
+-    log_message("Session summary: unknown_pid=%lld missing_path=%lld ipv6_block=%lld proxy_fallback=%lld",
++    ProxyBridge_SetUnknownProcessPolicy(RULE_ACTION_DIRECT, 0);
++    log_message("Session summary: unknown_pid=%lld missing_path=%lld ipv6_block=%lld proxy_fallback=%lld strict_proxy=%lld strict_block=%lld",
+                 g_session_counts.unknown_pid, g_session_counts.missing_path,
+-                g_session_counts.ipv6_block, g_session_counts.proxy_fallback);
++                g_session_counts.ipv6_block, g_session_counts.proxy_fallback,
++                g_session_counts.strict_proxy, g_session_counts.strict_block);
+     log_message("ProxyBridge stopped");
+
+     return TRUE;
+diff --git a/ProxyBridge.h b/ProxyBridge.h
+--- a/ProxyBridge.h
++++ b/ProxyBridge.h
+@@ -103,6 +103,8 @@
+ PROXYBRIDGE_API DWORD ProxyBridge_GetRelayStartError(UINT16 *port);
+ // Live listeners, low to high: TCP4, TCP6, UDP4, UDP6. Optional since P15.
+ PROXYBRIDGE_API DWORD ProxyBridge_GetRelayStatus(void);
++// Optional. Configure before Start. Stop restores DIRECT.
++PROXYBRIDGE_API void ProxyBridge_SetUnknownProcessPolicy(RuleAction action, UINT32 proxy_config_id);
+ PROXYBRIDGE_API BOOL ProxyBridge_Stop(void);
+ #ifdef __cplusplus
+ }
+diff --git a/ProxyBridgeCore.def b/ProxyBridgeCore.def
+--- a/ProxyBridgeCore.def
++++ b/ProxyBridgeCore.def
+@@ -23,3 +23,4 @@
+     ProxyBridge_TestProxyConfig @22
+     ProxyBridge_TestProxyConfigEx @23
+     ProxyBridge_GetRelayStatus @24
++    ProxyBridge_SetUnknownProcessPolicy @25

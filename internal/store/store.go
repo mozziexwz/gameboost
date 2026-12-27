@@ -74,6 +74,7 @@ const settingsVersion = 3
 // Settings is persisted in settings.json.
 type Settings struct {
 	SystemProxy       bool      `json:"systemProxy,omitempty"`
+	StrictGlobal      bool      `json:"strictGlobal,omitempty"`
 	Version           int       `json:"version"`
 	CurrentConfig     string    `json:"currentConfig"`
 	Mode              RouteMode `json:"mode"`

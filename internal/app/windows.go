@@ -95,8 +95,20 @@ func NewWindows(layout store.Layout, log *logx.Logger, corePath string, prepareR
 type coreAdapter struct{ core *redirector.Core }
 
 func (a coreAdapter) Prepare() {
+	_ = a.core.SetUnknownProcessPolicy(redirector.ActionDirect, 0)
 	a.core.EnableLogs(true)
 	a.core.SetTrafficLoggingEnabled(false)
+}
+
+func (a coreAdapter) ConfigureStrictGlobal(proxyID uint32, exclusions bool) (func() error, error) {
+	action := redirector.ActionProxy
+	if exclusions {
+		action, proxyID = redirector.ActionBlock, 0
+	}
+	if err := a.core.SetUnknownProcessPolicy(action, proxyID); err != nil {
+		return nil, err
+	}
+	return func() error { return a.core.SetUnknownProcessPolicy(redirector.ActionDirect, 0) }, nil
 }
 
 func (a coreAdapter) AddSOCKS5(host string, port uint16, user, password string, sendDomain bool) (uint32, error) {

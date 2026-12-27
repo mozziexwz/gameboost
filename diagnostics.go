@@ -20,6 +20,7 @@ func diagnosticRuleLines(settings store.Settings, running []string) []string {
 	if settings.Mode == store.ModeGlobal {
 		return []string{
 			"代理模式：全局模式",
+			fmt.Sprintf("严格防泄露：%t", settings.StrictGlobal),
 			"排除程序：" + strings.Join(settings.ExcludedProcesses, "、"),
 			"排除文件夹：" + strings.Join(settings.ExcludedFolders, "、"),
 			"自定义直连网段：" + strings.Join(settings.GlobalDirectCIDRs, "、"),

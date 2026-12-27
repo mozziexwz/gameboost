@@ -267,6 +267,7 @@ export namespace main {
 	    excludedProcesses: string[];
 	    excludedFolders: string[];
 	    globalDirectCidrs: string[];
+	    strictGlobal: boolean;
 	    builtinDirectCidrs: string[];
 	    exitTarget: string;
 	    transport: string;
@@ -293,6 +294,7 @@ export namespace main {
 	        this.excludedProcesses = source["excludedProcesses"];
 	        this.excludedFolders = source["excludedFolders"];
 	        this.globalDirectCidrs = source["globalDirectCidrs"];
+	        this.strictGlobal = source["strictGlobal"];
 	        this.builtinDirectCidrs = source["builtinDirectCidrs"];
 	        this.exitTarget = source["exitTarget"];
 	        this.transport = source["transport"];

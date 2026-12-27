@@ -285,7 +285,11 @@ export function Home(props: {
 
             <section className="home-foot">
                 <div className="state-block">
-                    <div className={'state-title ' + st.state}><span className="dot"/>{running && st.lastError ? '连接异常' : stateText[st.state]}</div>
+                    <div className={'state-title ' + st.state}>
+                        <span className="dot"/>{running && st.lastError ? '连接异常' : stateText[st.state]}
+                        {global && o.strictGlobal && <span className="badge" title={exclusions
+                            ? '未知来源的公网连接将被阻断' : '未知来源的公网连接将经节点代理'}>严格防泄露</span>}
+                    </div>
                     {note && <div className={global ? 'state-note global-note' : 'state-note'} title={note}>{note}</div>}
                 </div>
                 <button className={'hero-button ' + (running ? 'stop' : 'start')} disabled={running ? busy || switching : !canStart} onClick={toggle}>

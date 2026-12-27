@@ -219,6 +219,7 @@ func (a *App) Overview() OverviewDTO {
 		ExcludedProcesses:  settings.ExcludedProcesses,
 		ExcludedFolders:    settings.ExcludedFolders,
 		GlobalDirectCIDRs:  settings.GlobalDirectCIDRs,
+		StrictGlobal:       settings.StrictGlobal,
 		BuiltinDirectCIDRs: store.BuiltinDirectCIDRs(),
 		Status:             toStatusDTO(a.ctl.Status()),
 		Configs:            toConfigDTOs(list, settings.CurrentConfig),
@@ -272,6 +273,13 @@ func (a *App) SetMode(mode string) error {
 		return a.lockErr
 	}
 	return a.ctl.SetMode(store.RouteMode(mode))
+}
+
+func (a *App) SetStrictGlobal(enabled bool) error {
+	if a.lockErr != nil {
+		return a.lockErr
+	}
+	return a.ctl.SetStrictGlobal(enabled)
 }
 
 func (a *App) SetTargets(targets []string) ([]string, error) {

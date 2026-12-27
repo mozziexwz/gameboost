@@ -65,6 +65,7 @@ type OverviewDTO struct {
 	ExcludedProcesses  []string      `json:"excludedProcesses"`
 	ExcludedFolders    []string      `json:"excludedFolders"`
 	GlobalDirectCIDRs  []string      `json:"globalDirectCidrs"`
+	StrictGlobal       bool          `json:"strictGlobal"`
 	BuiltinDirectCIDRs []string      `json:"builtinDirectCidrs"`
 	ExitTarget         string        `json:"exitTarget"`
 	Transport          string        `json:"transport"` // the user's choice: tcp | udp

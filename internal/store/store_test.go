@@ -256,9 +256,10 @@ func TestGlobalSettingsRoundTrip(t *testing.T) {
 	l := NewLayout(t.TempDir())
 	writeFile(t, l.Settings, []byte(`{"version":3,"mode":"ip","targets":["203.0.113.1"],"processes":["game.exe"],"systemProxy":true}`))
 	s, err := l.LoadSettings()
-	if err != nil || len(s.ExcludedRules()) != 0 || len(s.GlobalDirectCIDRs) != 0 || s.Mode != ModeIP {
+	if err != nil || s.StrictGlobal || len(s.ExcludedRules()) != 0 || len(s.GlobalDirectCIDRs) != 0 || s.Mode != ModeIP {
 		t.Fatal(s, err)
 	}
+	s.StrictGlobal = true
 	s.ExcludedProcesses = []string{"tool.exe", "TOOL.exe"}
 	s.ExcludedFolders = []string{"C:/Tools", `c:\tools\`}
 	s.GlobalDirectCIDRs = []string{"10.1.1.1/8", "203.0.113.1/24", "203.0.113.0/24", "2001:db8::1"}
@@ -268,6 +269,9 @@ func TestGlobalSettingsRoundTrip(t *testing.T) {
 			t.Fatal(err)
 		}
 		s, err = l.LoadSettings()
+		if !s.StrictGlobal {
+			t.Fatalf("strict preference lost in mode %s", mode)
+		}
 		if err != nil || s.Mode != mode || !s.SystemProxy || strings.Join(s.Processes, ";") != "game.exe" || strings.Join(s.Targets, ";") != "203.0.113.1" || strings.Join(s.ExcludedRules(), ";") != `tool.exe;C:\Tools\*` {
 			t.Fatal(s, err)
 		}

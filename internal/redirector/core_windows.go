@@ -52,7 +52,7 @@ var exportNames = []string{
 }
 
 // Older builds may lack any of these exports.
-var optionalExports = []string{"SetLocalhostProxyPorts", "GetRelayStartError", "GetRelayStatus"}
+var optionalExports = []string{"SetLocalhostProxyPorts", "GetRelayStartError", "GetRelayStatus", "SetUnknownProcessPolicy"}
 
 // Core is a loaded ProxyBridgeCore.dll. The engine keeps global state, so
 // only one Core should be used per process. Never unload it while worker
@@ -327,6 +327,22 @@ const (
 	RelayUDP4
 	RelayUDP6
 )
+
+// SetUnknownProcessPolicy permits a reset on older cores, but never enables
+// strict routing without both the policy and the listener status API.
+func (c *Core) SetUnknownProcessPolicy(action Action, proxyID uint32) error {
+	if action != ActionDirect {
+		for _, name := range []string{"SetUnknownProcessPolicy", "GetRelayStatus"} {
+			if c.procs[name] == 0 {
+				return fmt.Errorf("严格防泄露要求新版分流核心，缺少 ProxyBridge_%s", name)
+			}
+		}
+	}
+	if c.procs["SetUnknownProcessPolicy"] != 0 {
+		c.call("SetUnknownProcessPolicy", uintptr(action), uintptr(proxyID))
+	}
+	return nil
+}
 
 // GetRelayStatus distinguishes an unavailable API from a stopped relay.
 func (c *Core) GetRelayStatus() (uint32, bool) {

@@ -41,6 +41,7 @@ func usage() {
   import-legacy <旧版文件夹>   从旧 BAT 启动器文件夹导入配置
   use <配置文件名>             选择节点配置
   mode <process|global|ip>             选择代理模式
+  strict-global <on|off>       设置全局模式的严格防泄露（默认关闭）
   processes <进程名或路径...>  保存加速进程清单
   folders <文件夹路径...>       保存加速文件夹清单
   exclude <进程名或路径...>    保存全局排除程序
@@ -115,7 +116,7 @@ func setup(fs *flag.FlagSet, args []string) (*env, []string, error) {
 func run(cmd string, args []string) error {
 	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	switch cmd {
-	case "status", "configs", "import", "import-link", "import-legacy", "use", "mode", "processes", "folders", "ips", "exclude", "exclude-folders", "direct", "transport", "check", "run", "clean":
+	case "status", "configs", "import", "import-link", "import-legacy", "use", "mode", "strict-global", "processes", "folders", "ips", "exclude", "exclude-folders", "direct", "transport", "check", "run", "clean":
 	default:
 		usage()
 		return fmt.Errorf("未知命令 %q", cmd)
@@ -128,7 +129,7 @@ func run(cmd string, args []string) error {
 	}
 	defer e.stop()
 	switch cmd {
-	case "mode", "processes", "folders", "ips", "exclude", "exclude-folders", "direct":
+	case "mode", "strict-global", "processes", "folders", "ips", "exclude", "exclude-folders", "direct":
 		release, err := winsys.AcquireInstance(instanceName)
 		if err != nil {
 			return fmt.Errorf("请先停止加速并退出正在使用分流核心的程序：%w", err)
@@ -192,6 +193,11 @@ func run(cmd string, args []string) error {
 		return e.ctl.SetGlobalRules(s.ExcludedProcesses, s.ExcludedFolders, s.GlobalDirectCIDRs)
 	case "ips":
 		return e.ctl.SetTargets(rest)
+	case "strict-global":
+		if len(rest) != 1 || (rest[0] != "on" && rest[0] != "off") {
+			return errors.New("用法：msboostctl strict-global <on|off>")
+		}
+		return e.ctl.SetStrictGlobal(rest[0] == "on")
 	case "mode":
 		if len(rest) != 1 {
 			return errors.New("用法：msboostctl mode <process|global|ip>")
@@ -247,6 +253,7 @@ func cmdStatus(e *env) error {
 	fmt.Printf("全局排除程序：%s\n", orNone(strings.Join(s.ExcludedProcesses, "、")))
 	fmt.Printf("全局排除文件夹：%s\n", orNone(strings.Join(s.ExcludedFolders, "、")))
 	fmt.Printf("自定义直连网段：%s\n", orNone(strings.Join(s.GlobalDirectCIDRs, "、")))
+	fmt.Printf("全局模式严格防泄露：%t\n", s.StrictGlobal)
 	fmt.Printf("内置直连网段：%s\n", strings.Join(store.BuiltinDirectCIDRs(), "、"))
 	fmt.Printf("出口检测目标：%s\n", app.ExitTargetURL)
 	transport := "TCP"

@@ -111,12 +111,98 @@ func TestGlobalEmptyNeverProxyOnly(t *testing.T) {
 
 type flushFailure struct{ closeFunc }
 
+type strictCore struct {
+	*fakeRedirector
+	warning string
+}
+
+func (r strictCore) ConfigureStrictGlobal(id uint32, exclusions bool) (func() error, error) {
+	r.record(fmt.Sprintf("strict %d exclusions=%t", id, exclusions))
+	return func() error { r.record("reset-policy"); return nil }, nil
+}
+
+func (r strictCore) IPv6RelayWarning() string { return r.warning }
+
+func TestStrictGlobal(t *testing.T) {
+	for _, which := range []string{"empty", "process", "folder"} {
+		t.Run(which, func(t *testing.T) {
+			h := globalHarness(t)
+			var names, paths []string
+			if which == "process" {
+				names = []string{"test.exe"}
+			}
+			if which == "folder" {
+				paths = []string{"C:/Games"}
+			}
+			if err := h.c.SetGlobalRules(names, paths, []string{"192.0.2.1"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.c.SetStrictGlobal(true); err != nil {
+				t.Fatal(err)
+			}
+			h.c.red = strictCore{h.red, ""}
+			if _, err := h.c.Start(); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.c.SetStrictGlobal(false); !errors.Is(err, ErrRunning) || !h.c.Settings().StrictGlobal {
+				t.Fatal(err)
+			}
+			calls, _, _ := h.red.snapshot()
+			if calls[2] != fmt.Sprintf("strict 1 exclusions=%t", which != "empty") {
+				t.Fatal(calls)
+			}
+			if err := h.c.Stop(); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.c.SetMode(store.ModeIP); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.c.SetTargets([]string{"192.0.2.1"}); err != nil {
+				t.Fatal(err)
+			}
+			h.c.red = h.red // a legacy DLL is sufficient outside global mode
+			if _, err := h.c.Start(); err != nil || !h.c.Settings().StrictGlobal {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestStrictLegacyDLL(t *testing.T) {
+	h := globalHarness(t)
+	if err := h.c.SetStrictGlobal(true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.c.Start(); err == nil || !strings.Contains(err.Error(), "严格防泄露") {
+		t.Fatal(err)
+	}
+	h.allEnginesClosed(t)
+	if calls, n, p := h.red.snapshot(); n+p != 0 || slices.Contains(calls, "start") || h.c.Status().State != StateIdle {
+		t.Fatal(calls)
+	}
+	if err := h.c.SetStrictGlobal(false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.c.Start(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func (flushFailure) FlushCache() error { return errors.New("flush failed") }
 
 func TestGlobalRollback(t *testing.T) {
-	for _, step := range []string{"proxy", "rule1", "takeover-proxy", "rule2", "disable", "ports", "rule3", "rule4", "firewall", "missingDNS", "DNS", "relay", "flush"} {
+	for _, step := range []string{"proxy", "rule1", "takeover-proxy", "rule2", "disable", "ports", "rule3", "rule4", "firewall", "missingDNS", "DNS", "relay", "flush", "strict-rule", "strict-v6"} {
 		t.Run(step, func(t *testing.T) {
 			h := globalHarness(t)
+			if strings.HasPrefix(step, "strict-") {
+				h.c.red = strictCore{h.red, "IPv6 中继未就绪"}
+				if err := h.c.SetStrictGlobal(true); err != nil {
+					t.Fatal(err)
+				}
+				if step == "strict-rule" {
+					h.red.failRuleCall = 1
+				}
+			}
 			h.red.failSOCKS = step == "proxy"
 			h.red.failTakeover = step == "takeover-proxy"
 			h.red.startFails = step == "relay"
@@ -161,8 +247,17 @@ func TestGlobalRollback(t *testing.T) {
 			if slices.Contains(calls, "firewall") != slices.Contains(calls, "undo-firewall") {
 				t.Fatal(calls)
 			}
-			if (step == "relay" || step == "flush") != slices.Contains(calls, "undo-dns") {
+			if (step == "relay" || step == "flush" || step == "strict-v6") != slices.Contains(calls, "undo-dns") {
 				t.Fatal(calls)
+			}
+			if step == "strict-rule" && !slices.Equal(calls[len(calls)-2:], []string{"reset-policy", "delete-proxy 1"}) {
+				t.Fatal(calls)
+			}
+			if step == "strict-v6" {
+				want := []string{"firewall", "dns", "start", "stop", "undo-dns", "undo-firewall", "delete-rule 6", "delete-rule 5", "localhost-ports []", "delete-rule 4", "delete-proxy 3", "delete-rule 2", "reset-policy", "delete-proxy 1"}
+				if !slices.Equal(calls[9:], want) || h.sys.driverStops != 1 || !strings.Contains(h.c.Status().LastError, "IPv6") {
+					t.Fatal(calls, h.c.Status())
+				}
 			}
 			if step == "flush" {
 				want := []string{"firewall", "dns", "start", "stop", "undo-dns", "undo-firewall", "delete-rule 6", "delete-rule 5", "localhost-ports []", "delete-rule 4", "delete-proxy 3", "delete-rule 2", "delete-proxy 1"}
